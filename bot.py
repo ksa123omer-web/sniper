@@ -6,12 +6,15 @@ CHAT = os.environ["CHAT_ID"].strip()
 KEY = os.environ["FINNHUB_KEY"].strip()
 
 # الشروط (عدّلها كما تحب)
-MIN_PRICE, MAX_PRICE = 1.0, 10.0
+MIN_PRICE, MAX_PRICE = 0.05, 10.0
 MIN_MOVE, MAX_MOVE = 8, 40          # نسبة الارتفاع % (فوق 40 = مطاردة)
 TARGETS = [5, 10, 15, 22]           # الأهداف % من الدخول
 MAX_RUN = 330 * 60                  # أقصى مدة للتشغيل بالثواني
 
 NY = ZoneInfo("America/New_York")
+
+def fmt(x):
+    return f"{x:.4f}" if x < 1 else f"{x:.2f}"
 
 def get(path, **q):
     q["token"] = KEY
@@ -66,7 +69,7 @@ def latest_news(sym):
 def stop_for(price, q):
     # أقرب دعم (قاع اليوم / الافتتاح / إغلاق أمس) بمخاطرة بين 3% و8%
     levels = [x for x in (q["l"], q["o"], q["pc"]) if x and price*0.92 <= x <= price*0.97]
-    return round(max(levels) if levels else price*0.94, 2)
+    return round(max(levels) if levels else price*0.94, 4)
 
 def scan(sym, state, today):
     if sym in state["open"] or state["sent"].get(sym) == today:
@@ -83,14 +86,14 @@ def scan(sym, state, today):
     if not news:
         return
     stop = stop_for(p, q)
-    targets = [round(p*(1+t/100), 2) for t in TARGETS]
+    targets = [round(p*(1+t/100), 4) for t in TARGETS]
     msg = (f"🇺🇸 ${sym} | إشارة زخم\n\n"
            f"📰 الخبر: {news.get('headline','')}\n{news.get('url','')}\n\n"
            f"🚀 الارتفاع: +{move:.1f}%\n"
-           f"✅ السعر وقت الإشارة: {p:.2f}$\n"
-           f"🎯 الأهداف: " + " – ".join(f"{t:.2f}$" for t in targets) + "\n"
-           f"🛑 وقف الخسارة: {stop:.2f}$\n\n"
-           f"⚠️ لا تطارد فوق {p*1.03:.2f}$")
+           f"✅ السعر وقت الإشارة: {fmt(p)}$\n"
+           f"🎯 الأهداف: " + " – ".join(f"{fmt(t)}$" for t in targets) + "\n"
+           f"🛑 وقف الخسارة: {fmt(stop)}$\n\n"
+           f"⚠️ لا تطارد فوق {fmt(p*1.03)}$")
     if send(msg):
         state["open"][sym] = {"entry": p, "stop": stop, "targets": targets, "hit": 0}
         state["sent"][sym] = today
@@ -103,7 +106,7 @@ def follow(sym, state):
     p, t = q["c"], state["open"][sym]
     if p <= t["stop"]:
         change = (t["stop"]/t["entry"] - 1)*100
-        if send(f"🛑 ${sym} وصل الوقف {t['stop']:.2f}$ (السعر {p:.2f}$)\n"
+        if send(f"🛑 ${sym} وصل الوقف {fmt(t['stop'])}$ (السعر {fmt(p)}$)\n"
                 f"انتهت الإشارة، النتيجة عند الوقف: {change:+.1f}%"):
             del state["open"][sym]
             save(state)
@@ -111,9 +114,9 @@ def follow(sym, state):
     hit = sum(p >= x for x in t["targets"])
     if hit > t["hit"]:
         new_stop = t["entry"] if hit == 1 else t["targets"][hit-2]
-        text = f"🎯 ${sym} حقق الهدف {hit}: {t['targets'][hit-1]:.2f}$\nارفع الوقف إلى {new_stop:.2f}$"
+        text = f"🎯 ${sym} حقق الهدف {hit}: {fmt(t['targets'][hit-1])}$\nارفع الوقف إلى {fmt(new_stop)}$"
         if hit == len(t["targets"]):
-            text = f"🏆 ${sym} حقق كل الأهداف، آخر سعر {p:.2f}$"
+            text = f"🏆 ${sym} حقق كل الأهداف، آخر سعر {fmt(p)}$"
         if send(text):
             t["hit"], t["stop"] = hit, new_stop
             if hit == len(t["targets"]):
