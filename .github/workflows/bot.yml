@@ -2,8 +2,9 @@ name: sniper-bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 13 * * 1-5"
-    - cron: "17 18 * * 1-5"
+    - cron: "47 8 * * 1-5"
+    - cron: "17 14 * * 1-5"
+    - cron: "17 19 * * 1-5"
 concurrency:
   group: sniper-bot
 permissions:
@@ -24,6 +25,8 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
       - name: save state
         if: always()
         run: |
