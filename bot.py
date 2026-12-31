@@ -17,7 +17,6 @@ MAX_RUN = 330 * 60
 # تنبيه "راقب" المبكر، بشروط أخف
 W_DAY, W_JUMP, W_DOLLAR, W_VOL_X = 2, 1, 5000, 2
 MAX_WATCH = 8                 # أقصى عدد تنبيهات "راقب" في اليوم
-WEAK_MARKET = -1.0            # تحذير إذا نزل ناسداك (QQQ) أكثر من هذا %
 
 NY = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
@@ -119,11 +118,6 @@ def rate(money, base, jump, news, near_high, market):
     score += 1 if market is not None and market >= 0 else 0
     return score
 
-def market_line(market):
-    if market is not None and market <= WEAK_MARKET:
-        return f"\n📉 تحذير: السوق ضعيف، ناسداك {market:+.1f}%"
-    return ""
-
 def scan(sym, p, move, state, today, market):
     b = bars(sym)
     cut = dt.datetime.now(UTC) - dt.timedelta(minutes=5)
@@ -143,7 +137,7 @@ def scan(sym, p, move, state, today, market):
                 and sum(d == today for d in watched.values()) < MAX_WATCH):
             if send(f"👀 راقب ${sym} | بداية حركة، وليست إشارة دخول\n\n"
                     f"السعر: {fmt(p)}$ | اليوم: +{move:.1f}% | آخر 5 دقائق: +{jump:.1f}%\n"
-                    f"السيولة: {money:,.0f}$" + market_line(market)):
+                    f"السيولة: {money:,.0f}$"):
                 watched[sym] = today
                 save(state)
         return
@@ -154,7 +148,7 @@ def scan(sym, p, move, state, today, market):
     targets = [round(p * (1 + t / 100), 4) for t in TARGETS]
     ratio = f"{money / base:.1f} ضعف" if base else "دخول جديد"
     msg = (f"🇺🇸 ${sym} | دخول سيولة\n"
-           f"⭐ قوة الإشارة: {score}/10{market_line(market)}\n\n"
+           f"⭐ قوة الإشارة: {score}/10\n\n"
            f"📰 {news or 'لا يوجد خبر، زخم وسيولة فقط'}\n\n"
            f"🚀 اليوم: +{move:.1f}% | آخر 5 دقائق: +{jump:.1f}%\n"
            f"💰 السيولة: {money:,.0f}$ ({ratio})\n"
