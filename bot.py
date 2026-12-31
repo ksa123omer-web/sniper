@@ -100,6 +100,28 @@ def bars(sym):
             start=start.strftime("%Y-%m-%dT%H:%M:%SZ"), limit=100)
     return (d.get("bars") or {}).get(sym, [])
 
+PAPER = "🧪 للتجربة فقط، الاستراتيجية ما أثبتت ربحها"
+
+def breakout(sym, p, state, today):
+    """يتابع خطة راقب: يرسل عند الاختراق، ويلغيها إذا كسرت الوقف أو ابتعد السعر"""
+    plan = state["plans"][sym]
+    if plan["date"] != today or p <= plan["stop"] or p > plan["level"] * 1.03:
+        del state["plans"][sym]
+        save(state)
+        return
+    if p <= plan["level"]:
+        return
+    if send(f"🔓 ${sym} اخترق {fmt(plan['level'])}$\n\n"
+            f"✅ السعر: {fmt(p)}$\n"
+            f"🎯 الأهداف: " + " – ".join(f"{fmt(t)}$" for t in plan["targets"]) + "\n"
+            f"🛑 الوقف: {fmt(plan['stop'])}$\n"
+            f"⚠️ لا تطارد فوق {fmt(plan['level'] * 1.03)}$\n\n{PAPER}"):
+        state["open"][sym] = {"entry": p, "stop": plan["stop"], "targets": plan["targets"], "hit": 0}
+        state["sent"][sym] = today
+        del state["plans"][sym]
+        record(sym, state, last=p, kind="breakout")
+        save(state)
+
 def headline(sym):
     start = dt.datetime.now(UTC) - dt.timedelta(hours=24)
     d = api("v1beta1/news", symbols=sym, limit=1,
@@ -135,9 +157,17 @@ def scan(sym, p, move, state, today, market):
         if (money >= W_DOLLAR and money >= W_VOL_X * base and jump >= W_JUMP
                 and watched.get(sym) != today
                 and sum(d == today for d in watched.values()) < MAX_WATCH):
-            if send(f"👀 راقب ${sym} | بداية حركة، وليست إشارة دخول\n\n"
-                    f"السعر: {fmt(p)}$ | اليوم: +{move:.1f}% | آخر 5 دقائق: +{jump:.1f}%\n"
-                    f"السيولة: {money:,.0f}$"):
+            level = round(max(x["h"] for x in b), 4)
+            stop = round(min(max(min(x["l"] for x in b), level * 0.92), level * 0.97), 4)
+            targets = [round(level + (level - stop) * k, 4) for k in (1.5, 2.5)]
+            if send(f"👀 راقب ${sym} | لا تدخل قبل الاختراق\n\n"
+                    f"السعر الآن: {fmt(p)}$ (اليوم +{move:.1f}%)\n"
+                    f"🔓 ندخل إذا اخترق: {fmt(level)}$\n"
+                    f"🎯 الأهداف: " + " – ".join(f"{fmt(t)}$" for t in targets) + "\n"
+                    f"🛑 الوقف: {fmt(stop)}$\n"
+                    f"💰 السيولة: {money:,.0f}$\n\n{PAPER}"):
+                state.setdefault("plans", {})[sym] = {
+                    "date": today, "level": level, "stop": stop, "targets": targets}
                 watched[sym] = today
                 save(state)
         return
@@ -155,10 +185,11 @@ def scan(sym, p, move, state, today, market):
            f"✅ السعر: {fmt(p)}$\n"
            f"🎯 الأهداف: " + " – ".join(f"{fmt(t)}$" for t in targets) + "\n"
            f"🛑 الوقف: {fmt(stop)}$\n\n"
-           f"⚠️ لا تطارد فوق {fmt(p * 1.03)}$")
+           f"⚠️ لا تطارد فوق {fmt(p * 1.03)}$\n\n{PAPER}")
     if send(msg):
         state["open"][sym] = {"entry": p, "stop": stop, "targets": targets, "hit": 0}
         state["sent"][sym] = today
+        state.get("plans", {}).pop(sym, None)
         record(sym, state, last=p, score=score)
         save(state)
 
@@ -266,7 +297,12 @@ def main():
                 p, move = q
                 if sym in state["open"]:
                     follow(sym, p, state)
-                elif (state["sent"].get(sym) != today
+                    continue
+                if sym in state.get("plans", {}):
+                    breakout(sym, p, state, today)
+                if sym in state["open"]:
+                    continue
+                if (state["sent"].get(sym) != today
                       and MIN_PRICE <= p <= MAX_PRICE
                       and W_DAY <= move <= MAX_DAY):
                     scan(sym, p, move, state, today, market)
