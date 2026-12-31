@@ -17,6 +17,10 @@ MAX_RUN = 330 * 60
 
 NY = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
+RIYADH = ZoneInfo("Asia/Riyadh")
+# أيام إجازة السوق الأمريكي 2027
+HOLIDAYS = {"2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
+            "2027-06-18", "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"}
 
 def fmt(x):
     return f"{x:.4f}" if x < 1 else f"{x:.2f}"
@@ -150,6 +154,18 @@ def follow(sym, p, state):
                 del state["open"][sym]
             save(state)
 
+def announce(state, today, count):
+    """رسالة واحدة في اليوم عند أول تشغيل، مع التنبيه إذا تأخر"""
+    if state.get("started") == today:
+        return
+    now = dt.datetime.now(NY)
+    late = now.hour * 60 + now.minute > 9 * 60 + 30
+    clock = now.astimezone(RIYADH).strftime("%H:%M")
+    note = "\n⚠️ بدأ متأخر، بعد افتتاح السوق" if late else ""
+    if send(f"🟢 البوت بدأ اليوم الساعة {clock} (الرياض)\nالأسهم: {count}{note}"):
+        state["started"] = today
+        save(state)
+
 def main():
     syms = symbols()
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
@@ -161,12 +177,13 @@ def main():
     save(state)
     while time.time() - start < MAX_RUN:
         now = dt.datetime.now(NY)
-        if now.weekday() >= 5 or now.hour >= 16:
+        if now.weekday() >= 5 or now.hour >= 16 or str(now.date()) in HOLIDAYS:
             break
         if now.hour < 4:
             time.sleep(60)
             continue
         today = str(now.date())
+        announce(state, today, len(syms))
         allsyms = list(dict.fromkeys(syms + list(state["open"])))
         for i in range(0, len(allsyms), 100):
             for sym, snap in snapshots(allsyms[i:i + 100]).items():

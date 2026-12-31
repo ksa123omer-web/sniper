@@ -2,9 +2,8 @@ name: sniper-bot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "47 8 * * 1-5"
-    - cron: "17 14 * * 1-5"
-    - cron: "17 19 * * 1-5"
+    # كل ساعة، لأن جدولة GitHub تتأخر. لا يعمل أكثر من بوت في نفس الوقت (concurrency)
+    - cron: "23 * * * *"
 concurrency:
   group: sniper-bot
 permissions:
