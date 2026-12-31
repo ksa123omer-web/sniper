@@ -177,11 +177,33 @@ def sweep(b, days, p):
     level, name = max(hit)
     return {"level": level, "name": name, "low": low}
 
+def fvg(f, atr, p):
+    """فجوة سعرية FVG صاعدة على 5 دقائق، ما انملت: (أسفلها، أعلاها)"""
+    for i in range(len(f) - 1, max(1, len(f) - 13), -1):
+        lo, hi = f[i-2][1], f[i][2]
+        if hi - lo >= 0.15 * atr and all(x[2] > lo for x in f[i:]) and p - 3 * atr <= lo and hi < p:
+            return lo, hi
+    return None
+
+def bos(f, p):
+    """كسر هيكل BOS: السعر فوق آخر قمة واضحة على 5 دقائق"""
+    for i in range(len(f) - 3, 1, -1):
+        if f[i][1] >= max(f[i-1][1], f[i-2][1], f[i+1][1], f[i+2][1]):
+            return p > f[i][1]
+    return False
+
+def ema(c, n):
+    e = c[0]
+    for x in c[1:]:
+        e += (x - e) * 2 / (n + 1)
+    return e
+
 def make_plan(b, days, p):
     """خطة على مقاس السهم: مستوياته هو، وتذبذبه هو (ATR)"""
     if len(days) < 5 or len(b) < 5:
         return None
-    f = five(b)[-15:]
+    full = five(b)
+    f = full[-15:]
     tr = [max(x[1], y[3]) - min(x[2], y[3]) for y, x in zip(f, f[1:])]
     atr = max(sum(tr) / len(tr) if tr else 0, p * 0.008)
     vol = sum(x[5] for x in b)
@@ -217,6 +239,9 @@ def make_plan(b, days, p):
         return {"entry": round(entry, 4), "stop": round(stop, 4), "targets": [round(x, 4) for x in t]}
 
     top = sup + 0.3 * atr
+    gap = fvg(full, atr, p)
+    if gap:                                # منطقة الدخول هي الفجوة نفسها
+        sup, top, sname = gap[0], gap[1], "أسفل فجوة سعرية FVG"
     sw = sweep(b, days, p)
     stop = sup - STOP_ATR * atr                      # الوقف تحت الدعم
     if sw and sw["low"] < sup:
@@ -225,8 +250,10 @@ def make_plan(b, days, p):
     if not a or not c:
         return None
     a["low"] = round(sup, 4)
-    return {"sweep": sw, "vwap": p > vwap, "pull": a, "break": c, "sname": sname, "lname": lname, "atr": round(atr, 4),
-            "rsi": rsi([x[3] for x in five(b)]),
+    c5 = [x[3] for x in full]
+    return {"sweep": sw, "fvg": gap, "bos": bos(full, p), "vwap": p > vwap,
+            "trend": len(c5) >= 9 and ema(c5, 9) > ema(c5, 20), "pull": a, "break": c, "sname": sname, "lname": lname, "atr": round(atr, 4),
+            "rsi": rsi(c5),
             "day_vol": vol / (sum(x[4] for x in days[-20:]) / len(days[-20:]) or 1)}
 
 def step_trade(t, p):
@@ -253,6 +280,15 @@ def goals(t):
 def card(icon, sym, decision, *lines):
     return "\n".join([f"{icon} القناص", "", f"📈 السهم: 🇺🇸 ${sym}", f"🧠 القرار: {decision}", "", *lines])
 
+def checks(pl, sig):
+    sw, gap = pl["sweep"], pl["fvg"]
+    return [(bool(sw), "سحب سيولة" + (f": نزل إلى {fmt(sw['low'])}$ تحت {sw['name']} ورجع فوقه" if sw else "")),
+            (bool(gap), "فجوة سعرية FVG" + (f": {fmt(gap[0])}$ – {fmt(gap[1])}$" if gap else "")),
+            (pl["bos"], "كسر هيكل BOS"),
+            (pl["vwap"], "فوق متوسط اليوم VWAP"),
+            (pl["trend"], "الاتجاه صاعد (EMA 9 فوق 20)"),
+            (sig["ratio"] >= 5 or not sig["ratio"], "سيولة 5 أضعاف معدله أو أكثر")]
+
 def plan_text(sym, p, move, sig, pl, news, until):
     a, c = pl["pull"], pl["break"]
     ratio = f"{sig['ratio']:.0f} أضعاف معدله" if sig["ratio"] else "دخول جديد"
@@ -271,12 +307,8 @@ def plan_text(sym, p, move, sig, pl, news, until):
         f"دخلت سيولة ورفعته {sig['jump']:+.1f}% في 5 دقائق.",
         f"الدعم {fmt(a['low'])}$: {pl['sname']}. المقاومة {fmt(c['entry'])}$: {pl['lname']}.",
         "ما وصل لأي دخول = ما في صفقة وما في خسارة.", "",
-        "🔎 التأكيدات:",
-        (f"✅ سحب سيولة: نزل إلى {fmt(pl['sweep']['low'])}$ تحت {pl['sweep']['name']} ورجع فوقه"
-         if pl["sweep"] else "❌ سحب سيولة: لا يوجد"),
-        f"{'✅' if pl['vwap'] else '❌'} السعر فوق متوسط اليوم VWAP",
-        f"{'✅' if sig['ratio'] >= 5 or not sig['ratio'] else '❌'} سيولة 5 أضعاف معدله أو أكثر",
-        f"{'✅' if news else '❌'} خبر خلال آخر 24 ساعة", "",
+        f"🔎 التأكيدات ({len([1 for x in checks(pl, sig) if x[0]])} من {len(checks(pl, sig))}):",
+        *[f"{'✅' if ok else '❌'} {name}" for ok, name in checks(pl, sig)], "",
         info, f"📰 الخبر: {news or 'لا يوجد'}", "",
         f"⏳ الخطة صالحة لين {until} (الرياض)", PAPER)
 

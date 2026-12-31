@@ -25,7 +25,7 @@ END = (dt.datetime.now(UTC) - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:
 daily = collections.defaultdict(list)
 for i in range(0, len(syms), 100): fetch(syms[i:i+100], "1Day", "2026-07-01T00:00:00Z", daily)
 R = collections.defaultdict(list); nb = 0; qq = {}; STAT = collections.Counter()
-VAR = [(1.0, .015), (1.0, .03), (2.0, .03), (3.0, .04)]
+VAR = [(1.0, .015), (1.0, .03)]
 def trade(b, k, px, side, fill_low):
     t = {"entry": px, "stop": side["stop"], "targets": side["targets"], "hit": 0}
     for n in range(k, len(b)):
@@ -52,7 +52,7 @@ def run(sym, day, prev, b, hist):
             pl = bot.make_plan(b[:i+1], hist, c)
             if not pl: continue
             todo.discard(vi); STAT[(vi, "plans")] += 1; up = 0; A, C = pl["pull"], pl["break"]
-            meta = dict(sweep=bool(pl["sweep"]), vwap=pl["vwap"], liq=sig["ratio"] >= 5 or not sig["ratio"], rth=m >= 570, late=m >= 600)
+            meta = dict(fvg=bool(pl["fvg"]), bos=pl["bos"], trend=pl["trend"], n=sum(bool(x[0]) for x in bot.checks(pl, sig)), sweep=bool(pl["sweep"]), vwap=pl["vwap"], liq=sig["ratio"] >= 5 or not sig["ratio"], rth=m >= 570, late=m >= 600)
             for k in range(i+1, len(b)):
                 t, o, h, l, cl, v = b[k]
                 if t > min(m+bot.VALID_MIN, bot.FLAT-1): break
@@ -91,9 +91,11 @@ def st(v):
     if not n: return "n=0"
     p = [x[4] for x in v]; up = sum(x for x in p if x > 0); dn = -sum(x for x in p if x < 0)
     return f"n={n} T1={100*sum(x[3]>0 for x in v)/n:.0f}% green={100*sum(x>0 for x in p)/n:.0f}% avg={sum(p)/n:+.2f}% PF={up/dn if dn else 0:.2f}"
-F = {"all": lambda x: 1, "pull": lambda x: x[5] == "pull", "break": lambda x: x[5] == "break", "sweep": lambda x: x[6]["sweep"], "no sweep": lambda x: not x[6]["sweep"],
-     "sweep+pull": lambda x: x[6]["sweep"] and x[5] == "pull", "sweep+break": lambda x: x[6]["sweep"] and x[5] == "break", "sweep+liq": lambda x: x[6]["sweep"] and x[6]["liq"],
-     "sweep+vwap+liq": lambda x: x[6]["sweep"] and x[6]["vwap"] and x[6]["liq"], "after10": lambda x: x[6]["late"], "break+vwap+liq+after10": lambda x: x[5] == "break" and x[6]["vwap"] and x[6]["liq"] and x[6]["late"]}
+M = lambda *k: (lambda x: all(x[6][q] for q in k))
+F = {"all": lambda x: 1, "pull": lambda x: x[5] == "pull", "break": lambda x: x[5] == "break", "sweep": M("sweep"), "fvg": M("fvg"),
+     "fvg+pull": lambda x: x[6]["fvg"] and x[5] == "pull", "bos": M("bos"), "trend": M("trend"), "sweep+bos": M("sweep", "bos"), "sweep+fvg": M("sweep", "fvg"), "fvg+bos+trend": M("fvg", "bos", "trend")}
+for q in range(1, 7): F[f"conf=={q}"] = lambda x, q=q: x[6]["n"] == q
+F["conf>=4"] = lambda x: x[6]["n"] >= 4; F["conf>=5"] = lambda x: x[6]["n"] >= 5; F["conf>=5 after10"] = lambda x: x[6]["n"] >= 5 and x[6]["late"]
 for vi, v in R.items():
     print("RES == stop_atr,min_risk", VAR[vi], "plans", STAT[(vi, "plans")], "activated", len(v))
     for n, f in F.items():
