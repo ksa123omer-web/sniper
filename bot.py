@@ -6,17 +6,18 @@ CHAT = os.environ["CHAT_ID"].strip()
 HEAD = {"APCA-API-KEY-ID": os.environ["ALPACA_KEY"].strip(),
         "APCA-API-SECRET-KEY": os.environ["ALPACA_SECRET"].strip()}
 
-# الشروط (عدّلها كما تحب)
+# متى يهتم البوت بالسهم
 MIN_PRICE, MAX_PRICE = 1.0, 10.0
-MIN_DAY, MAX_DAY = 4, 40      # ارتفاع اليوم %
-MIN_JUMP = 2                  # ارتفاع آخر 5 دقائق %
-MIN_DOLLAR = 10000            # سيولة آخر 5 دقائق (IEX فقط) بالدولار
-VOL_X = 3                     # كم ضعف عن المعدل
-TARGETS = [5, 10, 15, 22]
+MIN_DAY, MAX_DAY = 2, 40      # ارتفاع اليوم %
+MIN_JUMP = 1                  # ارتفاع آخر 5 دقائق %
+MIN_DOLLAR = 5000             # سيولة آخر 5 دقائق (IEX فقط) بالدولار
+VOL_X = 2                     # كم ضعف عن معدل السهم نفسه
+MAX_PLANS = 8                 # أقصى عدد خطط في اليوم
+VALID_MIN = 180               # صلاحية الخطة بالدقائق
 MAX_RUN = 330 * 60
-# تنبيه "راقب" المبكر، بشروط أخف
-W_DAY, W_JUMP, W_DOLLAR, W_VOL_X = 2, 1, 5000, 2
-MAX_WATCH = 8                 # أقصى عدد تنبيهات "راقب" في اليوم
+STOP_ATR, MIN_RISK = 1.0, 0.015    # بعد الوقف عن الدعم، وأقل مسافة للوقف
+LAST_PLAN, FLAT = 15 * 60, 15 * 60 + 55   # بتوقيت نيويورك
+PAPER = "🧪 تجريبي: الاستراتيجية ما أثبتت ربحها"
 
 NY = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
@@ -40,14 +41,18 @@ def api(path, **q):
         print("خطأ بيانات:", path, code)
         return {"error": code}
 
-def send(text):
-    data = urllib.parse.urlencode({"chat_id": CHAT, "text": text}).encode()
+def send(text, reply=None):
+    """يرجع رقم الرسالة، أو None إذا فشل الإرسال"""
+    q = {"chat_id": CHAT, "text": text, "disable_web_page_preview": "true"}
+    if reply:
+        q.update(reply_to_message_id=reply, allow_sending_without_reply="true")
     try:
-        urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=20)
-        return True
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                                    urllib.parse.urlencode(q).encode(), timeout=20) as r:
+            return json.load(r)["result"]["message_id"]
     except Exception as e:
         print("خطأ تيليجرام:", getattr(e, "code", type(e).__name__))
-        return False
+        return None
 
 def symbols():
     out = []
@@ -94,12 +99,6 @@ def quote(snap):
     except (KeyError, TypeError, ZeroDivisionError):
         return None
 
-def bars(sym):
-    start = dt.datetime.now(UTC) - dt.timedelta(minutes=35)
-    d = api("v2/stocks/bars", symbols=sym, timeframe="1Min", feed="iex",
-            start=start.strftime("%Y-%m-%dT%H:%M:%SZ"), limit=100)
-    return (d.get("bars") or {}).get(sym, [])
-
 def headline(sym):
     start = dt.datetime.now(UTC) - dt.timedelta(hours=24)
     d = api("v1beta1/news", symbols=sym, limit=1,
@@ -107,120 +106,279 @@ def headline(sym):
     n = d.get("news") or []
     return f"{n[0]['headline']}\n{n[0].get('url','')}" if n else None
 
-def rate(money, base, jump, news, near_high, market):
-    """تقييم من 10: السيولة 4، الحركة 3، الخبر 2، السوق 1"""
-    x = money / base if base else 0
-    score = (2 if money >= 50000 else 1 if money >= 20000 else 0)
-    score += (2 if x >= 10 else 1 if x >= 5 else 0)
-    score += (2 if jump >= 4 else 1 if jump >= 3 else 0)
-    score += 1 if near_high else 0
-    score += 2 if news else 0
-    score += 1 if market is not None and market >= 0 else 0
-    return score
+def intraday(sym):
+    """شموع دقيقة من 4 صباحًا: (دقيقة اليوم، فتح، أعلى، أدنى، إغلاق، حجم)"""
+    day = dt.datetime.now(NY).replace(hour=4, minute=0, second=0, microsecond=0)
+    d = api("v2/stocks/bars", symbols=sym, timeframe="1Min", feed="iex", limit=1000,
+            start=day.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    out = []
+    for x in (d.get("bars") or {}).get(sym, []):
+        t = when(x["t"]).astimezone(NY)
+        out.append((t.hour * 60 + t.minute, x["o"], x["h"], x["l"], x["c"], x["v"]))
+    return out
 
-def scan(sym, p, move, state, today, market):
-    b = bars(sym)
-    cut = dt.datetime.now(UTC) - dt.timedelta(minutes=5)
-    new = [x for x in b if when(x["t"]) >= cut]
-    old = [x for x in b if when(x["t"]) < cut]
-    if not new:
+def history(sym):
+    """شموع يومية سابقة (بدون اليوم): (فتح، أعلى، أدنى، إغلاق، حجم)"""
+    now = dt.datetime.now(NY)
+    d = api("v2/stocks/bars", symbols=sym, timeframe="1Day", feed="iex", limit=200,
+            adjustment="split",
+            start=(now - dt.timedelta(days=90)).strftime("%Y-%m-%dT00:00:00Z"))
+    return [(x["o"], x["h"], x["l"], x["c"], x["v"])
+            for x in (d.get("bars") or {}).get(sym, [])
+            if when(x["t"]).astimezone(NY).date() < now.date()]
+
+# ---------- الاستراتيجية (نفس الكود يستخدمه الاختبار) ----------
+
+def triggered(b, now, move):
+    """هل دخلت السهم سيولة وحركة أعلى من معدله؟"""
+    new = [x for x in b if now - 5 <= x[0] <= now]
+    old = [x for x in b if now - 35 <= x[0] < now - 5]
+    if not new or not MIN_DAY <= move <= MAX_DAY:
+        return None
+    money = sum(x[5] * x[4] for x in new)
+    base = sum(x[5] * x[4] for x in old) / 6
+    jump = (new[-1][4] / new[0][1] - 1) * 100
+    if money < MIN_DOLLAR or money < VOL_X * base or jump < MIN_JUMP:
+        return None
+    return {"money": money, "ratio": money / base if base else 0, "jump": jump}
+
+def five(b):
+    out = {}
+    for t, o, h, l, c, v in b:
+        k = t // 5
+        if k in out:
+            q = out[k]
+            out[k] = (q[0], max(q[1], h), min(q[2], l), c)
+        else:
+            out[k] = (o, h, l, c)
+    return [out[k] for k in sorted(out)]
+
+def rsi(c, n=14):
+    if len(c) <= n:
+        return None
+    d = [y - x for x, y in zip(c[-n-1:], c[-n:])]
+    up, dn = sum(x for x in d if x > 0), -sum(x for x in d if x < 0)
+    return 100.0 if not dn else 100 - 100 / (1 + up / dn)
+
+def sweep(b, days, p):
+    """سحب سيولة: نزل تحت قاع معروف خلال آخر 30 دقيقة ثم رجع فوقه"""
+    end = b[-1][0]
+    new, old = [x for x in b if x[0] > end - 30], [x for x in b if x[0] <= end - 30]
+    if len(new) < 3 or len(old) < 3:
+        return None
+    low = min(x[3] for x in new)
+    known = [(min(x[3] for x in old), "قاع اليوم السابق للحركة"), (days[-1][2], "قاع أمس")]
+    known += [(days[i][2], "دعم سابق") for i in range(1, len(days) - 1)
+              if days[i][2] < min(days[i-1][2], days[i+1][2])]
+    hit = [x for x in known if low < x[0] * 0.998 and low > x[0] * 0.95
+           and p > x[0] * 1.002 and old[-1][4] > x[0]]
+    if not hit:
+        return None
+    level, name = max(hit)
+    return {"level": level, "name": name, "low": low}
+
+def make_plan(b, days, p):
+    """خطة على مقاس السهم: مستوياته هو، وتذبذبه هو (ATR)"""
+    if len(days) < 5 or len(b) < 5:
+        return None
+    f = five(b)[-15:]
+    tr = [max(x[1], y[3]) - min(x[2], y[3]) for y, x in zip(f, f[1:])]
+    atr = max(sum(tr) / len(tr) if tr else 0, p * 0.008)
+    vol = sum(x[5] for x in b)
+    vwap = sum(x[5] * (x[2] + x[3] + x[4]) / 3 for x in b) / vol if vol else p
+    lv = [(max(x[2] for x in b), "قمة اليوم"), (min(x[3] for x in b), "قاع اليوم"),
+          (days[-1][1], "قمة أمس"), (days[-1][3], "إغلاق أمس"), (vwap, "متوسط اليوم VWAP"),
+          (max(x[1] for x in days[-20:]), "قمة 20 يوم")]
+    for i in range(1, len(days) - 1):
+        if days[i][1] > max(days[i-1][1], days[i+1][1]):
+            lv.append((days[i][1], "مقاومة سابقة"))
+        if days[i][2] < min(days[i-1][2], days[i+1][2]):
+            lv.append((days[i][2], "دعم سابق"))
+    step = 0.5 if p >= 2 else 0.25
+    lv += [(round(step * k, 2), "رقم نفسي") for k in range(1, int(p * 2 / step) + 1)]
+
+    up = sorted(x for x in lv if p + 0.3 * atr <= x[0] <= p + 3 * atr)
+    level, lname = up[0] if up else (max(p, max(x[2] for x in b)) + 0.3 * atr, "قمة اليوم")
+    dn = sorted(x for x in lv if p - 3 * atr <= x[0] <= p - 0.8 * atr)
+    sup, sname = dn[-1] if dn else (p - 1.5 * atr, "تراجع طبيعي للسهم")
+
+    def side(entry, stop):
+        stop = min(stop, entry * (1 - MIN_RISK))
+        r = entry - stop
+        if stop <= 0 or r / entry > 0.10:
+            return None
+        t = []
+        for x in sorted(x[0] for x in lv):
+            if x >= entry + r and (not t or x >= t[-1] + 0.7 * r) and x <= entry + 6 * r:
+                t.append(x)
+        t = t[:3]
+        while len(t) < 3:
+            t.append((t[-1] if t else entry) + (1.0 if t else 1.5) * r)
+        return {"entry": round(entry, 4), "stop": round(stop, 4), "targets": [round(x, 4) for x in t]}
+
+    top = sup + 0.3 * atr
+    sw = sweep(b, days, p)
+    stop = sup - STOP_ATR * atr                      # الوقف تحت الدعم
+    if sw and sw["low"] < sup:
+        stop = min(stop, sw["low"] - 0.2 * atr)   # وتحت قاع سحب السيولة
+    a, c = side(top, stop), side(level, level - (STOP_ATR + 0.5) * atr)
+    if not a or not c:
+        return None
+    a["low"] = round(sup, 4)
+    return {"sweep": sw, "vwap": p > vwap, "pull": a, "break": c, "sname": sname, "lname": lname, "atr": round(atr, 4),
+            "rsi": rsi([x[3] for x in five(b)]),
+            "day_vol": vol / (sum(x[4] for x in days[-20:]) / len(days[-20:]) or 1)}
+
+def step_trade(t, p):
+    """يحدّث الصفقة بسعر جديد. يرجع: stop أو hit أو done أو None"""
+    if p <= t["stop"]:
+        return "stop"
+    hit = sum(p >= x for x in t["targets"])
+    if hit <= t["hit"]:
+        return None
+    t["hit"] = hit
+    if hit == len(t["targets"]):
+        return "done"
+    t["stop"] = t["entry"] if hit == 1 else t["targets"][hit - 2]
+    return "hit"
+
+# ---------- الرسائل ----------
+
+def pct(a, b):
+    return f"{(a / b - 1) * 100:+.1f}%"
+
+def goals(t):
+    return " ← ".join(f"{fmt(x)}$" for x in t)
+
+def card(icon, sym, decision, *lines):
+    return "\n".join([f"{icon} القناص", "", f"📈 السهم: 🇺🇸 ${sym}", f"🧠 القرار: {decision}", "", *lines])
+
+def plan_text(sym, p, move, sig, pl, news, until):
+    a, c = pl["pull"], pl["break"]
+    ratio = f"{sig['ratio']:.0f} أضعاف معدله" if sig["ratio"] else "دخول جديد"
+    info = f"📊 السيولة: {sig['money']:,.0f}$ ({ratio}) | حجم اليوم: {pl['day_vol'] * 100:.0f}% من معدله"
+    if pl["rsi"] is not None:
+        info += f" | RSI: {pl['rsi']:.0f}"
+    return card("🔵", sym, "انتظر · لا تشتري بالسعر الحالي ✋",
+        f"💵 السعر الآن: {fmt(p)}$ (اليوم {move:+.1f}%)", "",
+        f"🔷 منطقة الدخول: {fmt(a['low'])}$ – {fmt(a['entry'])}$",
+        f"🎯 الأهداف: {goals(a['targets'])}",
+        f"🛑 وقف الخسارة: {fmt(a['stop'])}$ ({pct(a['stop'], a['entry'])})", "",
+        f"⚡ الدخول البديل: اختراق {fmt(c['entry'])}$ والثبات فوقه دقيقة",
+        f"🎯 الأهداف: {goals(c['targets'])}",
+        f"🛑 وقف الخسارة: {fmt(c['stop'])}$ ({pct(c['stop'], c['entry'])})", "",
+        "📝 السبب:",
+        f"دخلت سيولة ورفعته {sig['jump']:+.1f}% في 5 دقائق.",
+        f"الدعم {fmt(a['low'])}$: {pl['sname']}. المقاومة {fmt(c['entry'])}$: {pl['lname']}.",
+        "ما وصل لأي دخول = ما في صفقة وما في خسارة.", "",
+        "🔎 التأكيدات:",
+        (f"✅ سحب سيولة: نزل إلى {fmt(pl['sweep']['low'])}$ تحت {pl['sweep']['name']} ورجع فوقه"
+         if pl["sweep"] else "❌ سحب سيولة: لا يوجد"),
+        f"{'✅' if pl['vwap'] else '❌'} السعر فوق متوسط اليوم VWAP",
+        f"{'✅' if sig['ratio'] >= 5 or not sig['ratio'] else '❌'} سيولة 5 أضعاف معدله أو أكثر",
+        f"{'✅' if news else '❌'} خبر خلال آخر 24 ساعة", "",
+        info, f"📰 الخبر: {news or 'لا يوجد'}", "",
+        f"⏳ الخطة صالحة لين {until} (الرياض)", PAPER)
+
+# ---------- المتابعة ----------
+
+def scan(sym, p, move, state, today):
+    b = intraday(sym)
+    now = dt.datetime.now(NY)
+    m = now.hour * 60 + now.minute
+    sig = triggered(b, m, move)
+    pl = make_plan(b, history(sym), p) if sig else None
+    if not pl:
         return
-    money = sum(x["v"] * x["c"] for x in new)
-    base = sum(x["v"] * x["c"] for x in old) / 6
-    jump = (p / new[0]["o"] - 1) * 100
-    full = (move >= MIN_DAY and money >= MIN_DOLLAR
-            and money >= VOL_X * base and jump >= MIN_JUMP)
-    if not full:
-        watched = state.setdefault("watched", {})
-        if (money >= W_DOLLAR and money >= W_VOL_X * base and jump >= W_JUMP
-                and watched.get(sym) != today
-                and sum(d == today for d in watched.values()) < MAX_WATCH):
-            if send(f"👀 راقب ${sym} | بداية حركة، وليست إشارة دخول\n\n"
-                    f"السعر: {fmt(p)}$ | اليوم: +{move:.1f}% | آخر 5 دقائق: +{jump:.1f}%\n"
-                    f"السيولة: {money:,.0f}$"):
-                watched[sym] = today
-                save(state)
-        return
-    news = headline(sym)
-    score = rate(money, base, jump, news, p >= max(x["h"] for x in b) * 0.99, market)
-    low = min(x["l"] for x in b)
-    stop = round(min(max(low, p * 0.92), p * 0.97), 4)
-    targets = [round(p * (1 + t / 100), 4) for t in TARGETS]
-    ratio = f"{money / base:.1f} ضعف" if base else "دخول جديد"
-    msg = (f"🇺🇸 ${sym} | دخول سيولة\n"
-           f"⭐ قوة الإشارة: {score}/10\n\n"
-           f"📰 {news or 'لا يوجد خبر، زخم وسيولة فقط'}\n\n"
-           f"🚀 اليوم: +{move:.1f}% | آخر 5 دقائق: +{jump:.1f}%\n"
-           f"💰 السيولة: {money:,.0f}$ ({ratio})\n"
-           f"✅ السعر: {fmt(p)}$\n"
-           f"🎯 الأهداف: " + " – ".join(f"{fmt(t)}$" for t in targets) + "\n"
-           f"🛑 الوقف: {fmt(stop)}$\n\n"
-           f"⚠️ لا تطارد فوق {fmt(p * 1.03)}$")
-    if send(msg):
-        state["open"][sym] = {"entry": p, "stop": stop, "targets": targets, "hit": 0}
+    end = min(now + dt.timedelta(minutes=VALID_MIN), now.replace(hour=FLAT // 60, minute=FLAT % 60))
+    mid = send(plan_text(sym, p, move, sig, pl, headline(sym), end.astimezone(RIYADH).strftime("%H:%M")))
+    if mid:
+        state["plans"][sym] = {"date": today, "until": end.timestamp(), "msg": mid, "since": 0,
+                               "atr": pl["atr"], "pull": pl["pull"], "break": pl["break"]}
         state["sent"][sym] = today
-        record(sym, state, last=p, score=score)
         save(state)
 
-def record(sym, state, **new):
-    """سجل نتائج الإشارات، يستخدمه ملخص نهاية اليوم"""
-    log = state.setdefault("log", [])
-    day = state["sent"].get(sym, "")
-    row = next((x for x in log if x["sym"] == sym and x["date"] == day), None)
-    if row is None:
-        t = state["open"][sym]
-        row = {"sym": sym, "date": day, "entry": t["entry"], "hit": t["hit"], "end": ""}
-        log.append(row)
-        del log[:-300]
-    row.update(new)
+def cancel(sym, state, why):
+    pl = state["plans"].pop(sym)
+    send(card("⚪", sym, "إلغاء الخطة", "📝 السبب:", why, "ما في صفقة وما في خسارة."), pl["msg"])
+    save(state)
+
+def watch(sym, p, state, today):
+    pl = state["plans"][sym]
+    a, c, now = pl["pull"], pl["break"], time.time()
+    if pl["date"] != today or now >= pl["until"]:
+        return cancel(sym, state, "خلص وقت الخطة وما وصل لسعر الدخول.")
+    if p <= a["stop"]:
+        return cancel(sym, state, f"نزل بسرعة تحت {fmt(a['stop'])}$ وكسر الدعم.")
+    if p > c["entry"] + pl["atr"]:
+        return cancel(sym, state, f"طار إلى {fmt(p)}$ قبل التأكيد. ما نلحقه.")
+    if p <= a["entry"]:
+        side, why = a, f"رجع لمنطقة الدخول عند {fmt(p)}$."
+    elif p > c["entry"]:
+        pl["since"] = pl["since"] or now
+        if now - pl["since"] < 60:
+            return
+        side, why = c, f"اخترق {fmt(c['entry'])}$ وثبت فوقه."
+    else:
+        pl["since"] = 0
+        return
+    mid = send(card("🟢", sym, "تفعّل الدخول",
+        f"✅ سعر الدخول: {fmt(p)}$", f"🎯 الأهداف: {goals(side['targets'])}",
+        f"🛑 وقف الخسارة: {fmt(side['stop'])}$ ({pct(side['stop'], p)})", "",
+        "📝 السبب:", why, "", PAPER), pl["msg"])
+    if mid:
+        state["open"][sym] = {"entry": p, "stop": side["stop"], "targets": side["targets"],
+                              "hit": 0, "msg": pl["msg"]}
+        del state["plans"][sym]
+        state.setdefault("log", []).append({"sym": sym, "date": today, "way": "break" if side is c else "pull",
+                                            "hit": 0, "end": "", "pct": 0})
+        del state["log"][:-300]
+        save(state)
+
+def close(sym, price, state, icon, decision, why):
+    t = state["open"][sym]
+    if not send(card(icon, sym, decision, f"📊 النتيجة: {pct(price, t['entry'])}", "", "📝 الحالة:", why), t.get("msg")):
+        return
+    for x in reversed(state.get("log", [])):
+        if x["sym"] == sym and not x["end"]:
+            x.update(hit=t["hit"], end="closed", pct=round((price / t["entry"] - 1) * 100, 2))
+            break
+    del state["open"][sym]
+    save(state)
+
+def follow(sym, p, state):
+    old = state["open"][sym]
+    t = {**old}
+    ev = step_trade(t, p)
+    if ev == "stop":
+        why = "ضرب الوقف المرفوع." if t["hit"] else "ضرب وقف الخسارة. نطلع ونلتزم بالخطة."
+        close(sym, p, state, "🔴", "خروج", why)
+    elif ev == "done":
+        state["open"][sym] = t
+        close(sym, p, state, "🏆", "جني الأرباح", "حقق كل الأهداف.")
+    elif ev == "hit":
+        text = card("🟢", sym, "استمرار", f"🎯 حقق الهدف {t['hit']}: {fmt(t['targets'][t['hit'] - 1])}$",
+                    f"📊 الأداء الحالي: {pct(p, t['entry'])}", "", "🛡️ تحديث الحماية:",
+                    f"ارفع وقف الخسارة إلى {fmt(t['stop'])}$ ({pct(t['stop'], t['entry'])})")
+        if send(text, t.get("msg")):
+            state["open"][sym] = t
+            save(state)
 
 def summary(state, today):
-    """ملخص واحد بعد الإغلاق"""
     if state.get("started") != today or state.get("summary") == today:
         return
     log = state.get("log", [])
-    lines = []
-    for x in (x for x in log if x["date"] == today):
-        if x["hit"]:
-            res = f"🎯 وصل الهدف {x['hit']}"
-        elif x["end"] == "stop":
-            res = "🛑 ضرب الوقف"
-        else:
-            res = f"⏳ مفتوحة {(x['last'] / x['entry'] - 1) * 100:+.1f}%"
-        lines.append(f"${x['sym']}: {res}")
-    win = sum(x["hit"] > 0 for x in log)
-    loss = sum(x["hit"] == 0 and x["end"] == "stop" for x in log)
-    text = "📊 ملخص اليوم\n\n" + ("\n".join(lines) or "لا توجد إشارات اليوم")
-    text += (f"\n\nمنذ بداية التسجيل:\nوصلت الهدف الأول أو أكثر: {win}"
-             f"\nضربت الوقف قبل أي هدف: {loss}"
-             f"\nمفتوحة: {len(log) - win - loss}")
+    now = [x for x in log if x["date"] == today and x["end"]]
+    done = [x for x in log if x["end"]]
+    lines = [f"{'✅' if x['pct'] > 0 else '🔴' if x['pct'] < 0 else '⚪'} ${x['sym']}: {x['pct']:+.1f}%" for x in now]
+    text = "📊 ملخص القناص اليوم\n\n" + ("\n".join(lines) or "لا توجد صفقات مفعّلة اليوم")
+    if done:
+        win = sum(x["pct"] > 0 for x in done)
+        text += (f"\n\nمنذ بداية التسجيل:\nالصفقات: {len(done)} | الرابحة: {win} ({win / len(done) * 100:.0f}%)"
+                 f"\nمتوسط الصفقة: {sum(x['pct'] for x in done) / len(done):+.2f}%")
     if send(text):
         state["summary"] = today
         save(state)
-
-def follow(sym, p, state):
-    t = state["open"][sym]
-    record(sym, state, last=p)
-    if p <= t["stop"]:
-        change = (t["stop"] / t["entry"] - 1) * 100
-        if send(f"🛑 ${sym} وصل الوقف {fmt(t['stop'])}$ (السعر {fmt(p)}$)\n"
-                f"النتيجة عند الوقف: {change:+.1f}%"):
-            record(sym, state, end="stop")
-            del state["open"][sym]
-            save(state)
-        return
-    hit = sum(p >= x for x in t["targets"])
-    if hit > t["hit"]:
-        new_stop = t["entry"] if hit == 1 else t["targets"][hit - 2]
-        text = f"🎯 ${sym} حقق الهدف {hit}: {fmt(t['targets'][hit-1])}$\nارفع الوقف إلى {fmt(new_stop)}$"
-        if hit == len(t["targets"]):
-            text = f"🏆 ${sym} حقق كل الأهداف، آخر سعر {fmt(p)}$"
-        if send(text):
-            t["hit"], t["stop"] = hit, new_stop
-            record(sym, state, hit=hit)
-            if hit == len(t["targets"]):
-                del state["open"][sym]
-            save(state)
 
 def announce(state, today, count):
     """رسالة واحدة في اليوم عند أول تشغيل، مع التنبيه إذا تأخر"""
@@ -242,34 +400,44 @@ def main():
         send(f"✅ البوت شغال، الأسهم: {len(syms)}\nAlpaca: {ok}")
     start = time.time()
     state = load()
+    for k in ("open", "sent", "plans"):
+        state.setdefault(k, {})
+    state["log"] = [x for x in state.get("log", []) if "pct" in x]
     save(state)
     while time.time() - start < MAX_RUN:
         now = dt.datetime.now(NY)
         if now.weekday() >= 5 or str(now.date()) in HOLIDAYS:
             break
-        if now.hour >= 16:
-            summary(state, str(now.date()))
+        today, m = str(now.date()), now.hour * 60 + now.minute
+        if m >= 16 * 60:
+            summary(state, today)
             break
-        if now.hour < 4:
+        if m < 4 * 60:
             time.sleep(60)
             continue
-        today = str(now.date())
         announce(state, today, len(syms))
-        q = quote(snapshots(["QQQ"]).get("QQQ"))
-        market = q[1] if q else None
-        allsyms = list(dict.fromkeys(syms + list(state["open"])))
+        for sym in [s for s, x in state["plans"].items() if x["date"] != today or time.time() >= x["until"]]:
+            cancel(sym, state, "خلص وقت الخطة وما وصل لسعر الدخول.")
+        allsyms = list(dict.fromkeys(syms + list(state["open"]) + list(state["plans"])))
         for i in range(0, len(allsyms), 100):
             for sym, snap in snapshots(allsyms[i:i + 100]).items():
+                if sym in state["open"] and m >= FLAT:
+                    p = (snap.get("latestTrade") or {}).get("p")
+                    if p:
+                        close(sym, p, state, "⏰", "خروج قبل الإغلاق", "انتهى اليوم، ما نبيّت الصفقة.")
+                    continue
                 q = quote(snap)
                 if not q:
                     continue
                 p, move = q
                 if sym in state["open"]:
                     follow(sym, p, state)
-                elif (state["sent"].get(sym) != today
-                      and MIN_PRICE <= p <= MAX_PRICE
-                      and W_DAY <= move <= MAX_DAY):
-                    scan(sym, p, move, state, today, market)
+                elif sym in state["plans"]:
+                    watch(sym, p, state, today)
+                elif (m < LAST_PLAN and state["sent"].get(sym) != today
+                      and MIN_PRICE <= p <= MAX_PRICE and MIN_DAY <= move <= MAX_DAY
+                      and sum(d == today for d in state["sent"].values()) < MAX_PLANS):
+                    scan(sym, p, move, state, today)
         time.sleep(30)
     save(state)
 

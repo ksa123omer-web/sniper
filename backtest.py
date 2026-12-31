@@ -23,59 +23,54 @@ def fetch(c, tf, start, out):
         if not tok: return
 END = (dt.datetime.now(UTC) - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
 daily = collections.defaultdict(list)
-for i in range(0, len(syms), 100): fetch(syms[i:i+100], "1Day", "2026-09-20T00:00:00Z", daily)
-def ex(b, e, stop, tgt):
-    """ينفذ على افتتاح الشمعة التالية، والوقف أولًا إذا اجتمعا"""
-    px = b[e][1] * (1 + SLIP); r = None; kind = "eod"
-    for k in range(e, len(b)):
-        _, o, h, l, c, v = b[k]
-        if l <= stop: r, kind = min(o, stop), "stop"; break
-        if h >= tgt: r, kind = max(o, tgt) if k > e else tgt, "win"; break
-    if r is None: r = b[-1][4]
-    return kind, (r * (1 - SLIP) / px - 1) * 100
-R = collections.defaultdict(list); nb = 0
-qq = {}
-def run(sym, day, prev, b):
-    g = "train" if day < SPLIT else "test"; T = [x[0] for x in b]; done = set(); pv = vv = 0
-    for i, (t, o, h, l, c, v) in enumerate(b):
-        pv += v*(h+l+c)/3; vv += v
+for i in range(0, len(syms), 100): fetch(syms[i:i+100], "1Day", "2026-07-01T00:00:00Z", daily)
+R = collections.defaultdict(list); nb = 0; qq = {}; STAT = collections.Counter()
+VAR = [(1.0, .015), (1.0, .03), (2.0, .03), (3.0, .04)]
+def trade(b, k, px, side, fill_low):
+    t = {"entry": px, "stop": side["stop"], "targets": side["targets"], "hit": 0}
+    for n in range(k, len(b)):
+        m, o, h, l, c, v = b[n]
+        if m >= bot.FLAT: return o*(1-SLIP), t["hit"]
+        first = n == k
+        if (l if fill_low or not first else c) <= t["stop"]: return min(o if not first else 9e9, t["stop"])*(1-SLIP), t["hit"]
+        if first: continue            # لا نحسب هدفًا في نفس دقيقة الدخول
+        ev = bot.step_trade(t, h)
+        if ev == "done": return t["targets"][-1], t["hit"]
+    return b[-1][4]*(1-SLIP), t["hit"]
+def run(sym, day, prev, b, hist):
+    g = "train" if day < SPLIT else "test"
+    todo = set(range(len(VAR)))
+    for i in range(5, len(b)-1):
+        m, c = b[i][0], b[i][4]
+        if m >= bot.LAST_PLAN or not todo: break
         mv = (c/prev-1)*100
-        if not (1 <= c <= 10 and 4 <= mv <= 40) or i+1 >= len(b) or i < 4: continue
-        # الطريقة الحالية
-        if "A" not in done:
-            a5 = bisect.bisect_left(T, t-4); a35 = bisect.bisect_left(T, t-34)
-            m = sum(x[5]*x[4] for x in b[a5:i+1]); bs = sum(x[5]*x[4] for x in b[a35:a5])/6
-            if m >= 10000 and m >= 3*bs and (c/b[a5][1]-1)*100 >= 2:
-                done.add("A"); st = min(max(min(x[3] for x in b[a35:i+1]), c*.92), c*.97)
-                R[("A current",)].append((g, day, sym, *ex(b, i+1, st, c*1.05)))
-                R[("A tiny target +1% / stop -10%",)].append((g, day, sym, *ex(b, i+1, c*.9, c*1.01)))
-        if t < 585 or t > 900: continue
-        w = bisect.bisect_left(T, t-45); W = b[w:i]
-        if len(W) < 6: continue
-        j = max(range(len(W)), key=lambda k: W[k][2]); H = W[j][2]
-        if j < 1 or j > len(W)-3: continue
-        L0 = min(x[3] for x in W[:j+1]); 
-        if H/L0-1 < .03: continue
-        PL = min(x[3] for x in W[j+1:]+[b[i]]); rt = (H-PL)/(H-L0)
-        if not .2 <= rt <= .65: continue
-        m = sum(x[5]*x[4] for x in W[:j+1] if x[0] > W[j][0]-10)
-        st = PL*.998; risk = c/st-1
-        if m < 5000 or not .01 <= risk <= .08: continue
-        vw = c > pv/vv; trig = []
-        if c > H: trig.append("breakH")
-        elif c > max(x[2] for x in W[-3:]): trig.append("bounce")
-        qm = qq.get((day, t))
-        for tr, t0, M, V, Q in itertools.product(trig, (585, 600, 630), (5000, 10000, 25000), (0, 1), (0, 1)):
-            if t < t0 or m < M or (V and not vw) or (Q and (qm is None or qm < -.3)): continue
-            k = ("B", tr, t0, M, "vwap" if V else "-", "mkt" if Q else "-")
-            if k in done: continue
-            done.add(k)
-            for rr in (1, 1.5, 2, 3): R[k+(rr,)].append((g, day, sym, *ex(b, i+1, st, c+(c-st)*rr)))
+        if not (1 <= c <= 10 and 2 <= mv <= 40): continue
+        sig = bot.triggered(b[max(0, i-40):i+1], m, mv)
+        if not sig: continue
+        for vi in list(todo):
+            bot.STOP_ATR, bot.MIN_RISK = VAR[vi]
+            pl = bot.make_plan(b[:i+1], hist, c)
+            if not pl: continue
+            todo.discard(vi); STAT[(vi, "plans")] += 1; up = 0; A, C = pl["pull"], pl["break"]
+            meta = dict(sweep=bool(pl["sweep"]), vwap=pl["vwap"], liq=sig["ratio"] >= 5 or not sig["ratio"], rth=m >= 570, late=m >= 600)
+            for k in range(i+1, len(b)):
+                t, o, h, l, cl, v = b[k]
+                if t > min(m+bot.VALID_MIN, bot.FLAT-1): break
+                if l <= A["entry"]:
+                    px = min(o, A["entry"]); x, hit = trade(b, k, px, A, True); way = "pull"
+                elif cl > C["entry"]:
+                    up += 1
+                    if h > C["entry"]+pl["atr"]*1.5 and up < 2: break
+                    if up < 2: continue
+                    px = cl*(1+SLIP); x, hit = trade(b, k, px, C, False); way = "break"
+                else: up = 0; continue
+                R[vi].append((g, day, sym, hit, (x/px-1)*100, way, meta)); break
 def load(c):
     global nb
     out = collections.defaultdict(list); fetch(c, "1Min", f"{START}T08:00:00Z", out)
     for s, bars in out.items():
-        cl = sorted((bot.when(x["t"]).astimezone(NY).date(), x["c"]) for x in daily.get(s, [])); D = collections.defaultdict(list)
+        cl = sorted((bot.when(x["t"]).astimezone(NY).date(), x["c"]) for x in daily.get(s, []))
+        hs = sorted((bot.when(x["t"]).astimezone(NY).date(), (x["o"], x["h"], x["l"], x["c"], x["v"])) for x in daily.get(s, [])); D = collections.defaultdict(list)
         for x in bars:
             z = bot.when(x["t"]).astimezone(NY); m = z.hour*60+z.minute
             if 240 <= m < 960: D[z.date()].append((m, x["o"], x["h"], x["l"], x["c"], x["v"]))
@@ -86,7 +81,7 @@ def load(c):
             if s == "QQQ":
                 last = None; mp = {x[0]: x[4] for x in b}
                 for m in range(240, 960): last = mp.get(m, last); qq[(day, m)] = (last/p[-1][1]-1)*100 if last else None
-            else: run(s, day, p[-1][1], b)
+            else: run(s, day, p[-1][1], b, [q for d0, q in hs if d0 < day][-62:])
 load(["QQQ"])
 S = [s for s in syms if s != "QQQ"]
 for i in range(0, len(S), 20): load(S[i:i+20])
@@ -95,14 +90,12 @@ def st(v):
     n = len(v)
     if not n: return "n=0"
     p = [x[4] for x in v]; up = sum(x for x in p if x > 0); dn = -sum(x for x in p if x < 0)
-    c = collections.Counter(x[3] for x in v)
-    return f"n={n} target={c['win']} stop={c['stop']} eod={c['eod']} hit%={100*c['win']/n:.0f} green%={100*sum(x>0 for x in p)/n:.0f} avg={sum(p)/n:+.2f}% PF={up/dn if dn else 0:.2f}"
-sp = lambda v: ([x for x in v if x[0] == "train"], [x for x in v if x[0] == "test"])
-for k in R:
-    if k[0] != "B": a, b = sp(R[k]); print("RES", k, "\nRES   OCT-NOV", st(a), "\nRES   DEC    ", st(b))
-B = [(k, *sp(v)) for k, v in R.items() if k[0] == "B"]; av = lambda v: sum(x[4] for x in v)/len(v) if v else 0
-ok = sorted([x for x in B if len(x[1]) >= 40], key=lambda x: -av(x[1]))
-print("RES configs", len(B), "eligible", len(ok), "profitable train", sum(av(x[1]) > 0 for x in ok), "both", sum(av(x[1]) > 0 and av(x[2]) > 0 for x in ok))
-for k, a, b in ok[:10]: print("RES", k, "\nRES   OCT-NOV", st(a), "\nRES   DEC    ", st(b))
-print("RES max hit rate eligible:"); 
-for k, a, b in sorted(ok, key=lambda x: -sum(y[3] == "win" for y in x[1])/len(x[1]))[:3]: print("RES", k, "\nRES   OCT-NOV", st(a), "\nRES   DEC    ", st(b))
+    return f"n={n} T1={100*sum(x[3]>0 for x in v)/n:.0f}% green={100*sum(x>0 for x in p)/n:.0f}% avg={sum(p)/n:+.2f}% PF={up/dn if dn else 0:.2f}"
+F = {"all": lambda x: 1, "pull": lambda x: x[5] == "pull", "break": lambda x: x[5] == "break", "sweep": lambda x: x[6]["sweep"], "no sweep": lambda x: not x[6]["sweep"],
+     "sweep+pull": lambda x: x[6]["sweep"] and x[5] == "pull", "sweep+break": lambda x: x[6]["sweep"] and x[5] == "break", "sweep+liq": lambda x: x[6]["sweep"] and x[6]["liq"],
+     "sweep+vwap+liq": lambda x: x[6]["sweep"] and x[6]["vwap"] and x[6]["liq"], "after10": lambda x: x[6]["late"], "break+vwap+liq+after10": lambda x: x[5] == "break" and x[6]["vwap"] and x[6]["liq"] and x[6]["late"]}
+for vi, v in R.items():
+    print("RES == stop_atr,min_risk", VAR[vi], "plans", STAT[(vi, "plans")], "activated", len(v))
+    for n, f in F.items():
+        w = [x for x in v if f(x)]
+        print(f"RES  {n:22} OCT-NOV {st([x for x in w if x[0]=='train'])} | DEC {st([x for x in w if x[0]=='test'])}")
