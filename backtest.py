@@ -1,73 +1,108 @@
-"""فحص الشروط على بيانات Alpaca السابقة. لا يرسل شيئًا ولا يتداول."""
-import os, datetime as dt, collections
+"""اختبار طرق الدخول على 3 أشهر. لا يرسل شيئًا ولا يتداول."""
+import os, bisect, itertools, collections, datetime as dt, time
 os.environ.setdefault("TELEGRAM_TOKEN", "x"); os.environ.setdefault("CHAT_ID", "x")
 import bot
-NY = bot.NY
-syms = bot.symbols()
-days = [dt.date(2026, 12, d) for d in (21, 22, 23, 24, 28, 29, 30, 31)]
-def fetch(tf, start, end, chunk):
-    out = collections.defaultdict(list)
-    def go(c):
-        tok = None
-        while True:
-            q = dict(symbols=",".join(c), timeframe=tf, feed="iex", start=start, end=end, limit=10000, adjustment="split")
-            if tok: q["page_token"] = tok
-            d = bot.api("v2/stocks/bars", **q)
-            if "error" in d:
-                if d["error"] in (400, 422) and len(c) > 1:
-                    go(c[:len(c)//2]); go(c[len(c)//2:])
-                return
-            for s, b in (d.get("bars") or {}).items(): out[s] += b
-            tok = d.get("next_page_token")
-            if not tok: return
-    for i in range(0, len(syms), chunk): go(syms[i:i+chunk])
-    return out
-daily = fetch("1Day", "2026-12-15T00:00:00Z", "2026-12-31T23:59:00Z", 100)
-close = {s: {bot.when(b["t"]).astimezone(NY).date(): b["c"] for b in v} for s, v in daily.items()}
-print("SYMS", len(syms), "WITH_DATA", len(daily))
-SETS = {  # يوم, قفزة, سيولة, ضعف
- "now 4/2/10k/3x": (4, 2, 10000, 3), "4/1.5/10k/3x": (4, 1.5, 10000, 3), "4/2/5k/3x": (4, 2, 5000, 3),
- "4/1.5/5k/3x": (4, 1.5, 5000, 3), "3/1.5/5k/3x": (3, 1.5, 5000, 3), "4/2/2.5k/3x": (4, 2, 2500, 3),
- "4/3/10k/5x": (4, 3, 10000, 5), "4/2/25k/3x": (4, 2, 25000, 3)}
-res = {k: [] for k in SETS}
-fun = collections.Counter()
-for day in days:
-    a = dt.datetime.combine(day, dt.time(4), NY).astimezone(bot.UTC); z = dt.datetime.combine(day, dt.time(16), NY).astimezone(bot.UTC)
-    if day == days[-1]: z = min(z, dt.datetime.now(bot.UTC) - dt.timedelta(minutes=1))
-    f = "%Y-%m-%dT%H:%M:%SZ"
-    mins = fetch("1Min", a.strftime(f), z.strftime(f), 50)
-    for s, b in mins.items():
-        ps = [d for d in close.get(s, {}) if d < day]
-        if not ps: continue
-        prev = close[s][max(ps)]; done = set(); T = [bot.when(x["t"]) for x in b]
-        st = collections.Counter()
-        for i, x in enumerate(b):
-            p = x["c"]; mv = (p/prev-1)*100
-            if not 1 <= p <= 10: continue
-            st["price"] = 1
-            if not 3 <= mv <= 40: continue
-            if mv >= 4: st["day4"] = 1
-            end = T[i] + dt.timedelta(minutes=1)
-            w = [k for k in range(max(0, i-34), i+1) if (end-T[k]).total_seconds() <= 2100]
-            new = [b[k] for k in w if (end-T[k]).total_seconds() <= 300]; old = [b[k] for k in w if (end-T[k]).total_seconds() > 300]
-            money = sum(q["v"]*q["c"] for q in new); base = sum(q["v"]*q["c"] for q in old)/6; jump = (p/new[0]["o"]-1)*100
-            if mv >= 4 and jump >= 2:
-                st["jump2"] = 1
-                if money >= 10000: st["money10k"] = 1
-                if money >= 5000: st["money5k"] = 1
-            low = min(q["l"] for q in new+old); stop = min(max(low, p*.92), p*.97)
-            for k, (D, J, M, X) in SETS.items():
-                if k in done or mv < D or jump < J or money < M or money < X*base: continue
-                done.add(k); out = "open"; r = (b[-1]["c"]/p-1)*100
-                for q in b[i+1:]:
-                    if q["l"] <= stop: out, r = "stop", (stop/p-1)*100; break
-                    if q["h"] >= p*1.05: out, r = "win", 5.0; break
-                res[k].append((str(day), end.astimezone(NY).strftime("%H:%M"), s, round(p, 3), out, round(r, 1)))
-        fun.update({(str(day), k): 1 for k in st})
-print("FUNNEL (stocks per day)")
-for d in days: print(d, {k: fun[(str(d), k)] for k in ("price", "day4", "jump2", "money5k", "money10k")})
-for k, v in res.items():
-    c = collections.Counter(x[4] for x in v); n = len(v)
-    print(f"{k:16} n={n} perday={n/len(days):.1f} win={c['win']} stop={c['stop']} open={c['open']} avg={sum(x[5] for x in v)/n if n else 0:+.2f}%", dict(collections.Counter(x[0][5:] for x in v)))
-    h = collections.Counter("pre" if x[1] < "09:30" else "open" if x[1] < "11:45" else "late" for x in v); print("    time", dict(h))
-print("DETAIL now"); [print(*x) for x in res["now 4/2/10k/3x"]]
+NY, UTC = bot.NY, bot.UTC
+SLIP = 0.002                      # انزلاق وفرق سعر لكل طرف
+START, SPLIT = dt.date(2026, 10, 1), dt.date(2026, 12, 1)
+syms = bot.symbols() + ["QQQ"]
+def fetch(c, tf, start, out):
+    tok = None
+    while True:
+        q = dict(symbols=",".join(c), timeframe=tf, feed="iex", start=start, end=END, limit=10000, adjustment="split")
+        if tok: q["page_token"] = tok
+        d = bot.api("v2/stocks/bars", **q)
+        if d.get("error") == 429: time.sleep(20); continue
+        if "error" in d:
+            if d["error"] in (400, 422) and len(c) > 1 and not tok:
+                fetch(c[:len(c)//2], tf, start, out); fetch(c[len(c)//2:], tf, start, out)
+            else: print("LOST", c, d["error"])
+            return
+        for s, b in (d.get("bars") or {}).items(): out[s] += b
+        tok = d.get("next_page_token")
+        if not tok: return
+END = (dt.datetime.now(UTC) - dt.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+daily = collections.defaultdict(list)
+for i in range(0, len(syms), 100): fetch(syms[i:i+100], "1Day", "2026-09-20T00:00:00Z", daily)
+def ex(b, e, stop, tgt):
+    """ينفذ على افتتاح الشمعة التالية، والوقف أولًا إذا اجتمعا"""
+    px = b[e][1] * (1 + SLIP); r = None; kind = "eod"
+    for k in range(e, len(b)):
+        _, o, h, l, c, v = b[k]
+        if l <= stop: r, kind = min(o, stop), "stop"; break
+        if h >= tgt: r, kind = max(o, tgt) if k > e else tgt, "win"; break
+    if r is None: r = b[-1][4]
+    return kind, (r * (1 - SLIP) / px - 1) * 100
+R = collections.defaultdict(list); nb = 0
+qq = {}
+def run(sym, day, prev, b):
+    g = "train" if day < SPLIT else "test"; T = [x[0] for x in b]; done = set(); pv = vv = 0
+    for i, (t, o, h, l, c, v) in enumerate(b):
+        pv += v*(h+l+c)/3; vv += v
+        mv = (c/prev-1)*100
+        if not (1 <= c <= 10 and 4 <= mv <= 40) or i+1 >= len(b) or i < 4: continue
+        # الطريقة الحالية
+        if "A" not in done:
+            a5 = bisect.bisect_left(T, t-4); a35 = bisect.bisect_left(T, t-34)
+            m = sum(x[5]*x[4] for x in b[a5:i+1]); bs = sum(x[5]*x[4] for x in b[a35:a5])/6
+            if m >= 10000 and m >= 3*bs and (c/b[a5][1]-1)*100 >= 2:
+                done.add("A"); st = min(max(min(x[3] for x in b[a35:i+1]), c*.92), c*.97)
+                R[("A current",)].append((g, day, sym, *ex(b, i+1, st, c*1.05)))
+                R[("A tiny target +1% / stop -10%",)].append((g, day, sym, *ex(b, i+1, c*.9, c*1.01)))
+        if t < 585 or t > 900: continue
+        w = bisect.bisect_left(T, t-45); W = b[w:i]
+        if len(W) < 6: continue
+        j = max(range(len(W)), key=lambda k: W[k][2]); H = W[j][2]
+        if j < 1 or j > len(W)-3: continue
+        L0 = min(x[3] for x in W[:j+1]); 
+        if H/L0-1 < .03: continue
+        PL = min(x[3] for x in W[j+1:]+[b[i]]); rt = (H-PL)/(H-L0)
+        if not .2 <= rt <= .65: continue
+        m = sum(x[5]*x[4] for x in W[:j+1] if x[0] > W[j][0]-10)
+        st = PL*.998; risk = c/st-1
+        if m < 5000 or not .01 <= risk <= .08: continue
+        vw = c > pv/vv; trig = []
+        if c > H: trig.append("breakH")
+        elif c > max(x[2] for x in W[-3:]): trig.append("bounce")
+        qm = qq.get((day, t))
+        for tr, t0, M, V, Q in itertools.product(trig, (585, 600, 630), (5000, 10000, 25000), (0, 1), (0, 1)):
+            if t < t0 or m < M or (V and not vw) or (Q and (qm is None or qm < -.3)): continue
+            k = ("B", tr, t0, M, "vwap" if V else "-", "mkt" if Q else "-")
+            if k in done: continue
+            done.add(k)
+            for rr in (1, 1.5, 2, 3): R[k+(rr,)].append((g, day, sym, *ex(b, i+1, st, c+(c-st)*rr)))
+def load(c):
+    global nb
+    out = collections.defaultdict(list); fetch(c, "1Min", f"{START}T08:00:00Z", out)
+    for s, bars in out.items():
+        cl = sorted((bot.when(x["t"]).astimezone(NY).date(), x["c"]) for x in daily.get(s, [])); D = collections.defaultdict(list)
+        for x in bars:
+            z = bot.when(x["t"]).astimezone(NY); m = z.hour*60+z.minute
+            if 240 <= m < 960: D[z.date()].append((m, x["o"], x["h"], x["l"], x["c"], x["v"]))
+        nb += len(bars)
+        for day, b in D.items():
+            p = [q for q in cl if q[0] < day]
+            if not p: continue
+            if s == "QQQ":
+                last = None; mp = {x[0]: x[4] for x in b}
+                for m in range(240, 960): last = mp.get(m, last); qq[(day, m)] = (last/p[-1][1]-1)*100 if last else None
+            else: run(s, day, p[-1][1], b)
+load(["QQQ"])
+S = [s for s in syms if s != "QQQ"]
+for i in range(0, len(S), 20): load(S[i:i+20])
+print("BARS", nb, "DAYS", len({k[0] for k in qq}))
+def st(v):
+    n = len(v)
+    if not n: return "n=0"
+    p = [x[4] for x in v]; up = sum(x for x in p if x > 0); dn = -sum(x for x in p if x < 0)
+    c = collections.Counter(x[3] for x in v)
+    return f"n={n} target={c['win']} stop={c['stop']} eod={c['eod']} hit%={100*c['win']/n:.0f} green%={100*sum(x>0 for x in p)/n:.0f} avg={sum(p)/n:+.2f}% PF={up/dn if dn else 0:.2f}"
+sp = lambda v: ([x for x in v if x[0] == "train"], [x for x in v if x[0] == "test"])
+for k in R:
+    if k[0] != "B": a, b = sp(R[k]); print("RES", k, "\nRES   OCT-NOV", st(a), "\nRES   DEC    ", st(b))
+B = [(k, *sp(v)) for k, v in R.items() if k[0] == "B"]; av = lambda v: sum(x[4] for x in v)/len(v) if v else 0
+ok = sorted([x for x in B if len(x[1]) >= 40], key=lambda x: -av(x[1]))
+print("RES configs", len(B), "eligible", len(ok), "profitable train", sum(av(x[1]) > 0 for x in ok), "both", sum(av(x[1]) > 0 and av(x[2]) > 0 for x in ok))
+for k, a, b in ok[:10]: print("RES", k, "\nRES   OCT-NOV", st(a), "\nRES   DEC    ", st(b))
+print("RES max hit rate eligible:"); 
+for k, a, b in sorted(ok, key=lambda x: -sum(y[3] == "win" for y in x[1])/len(x[1]))[:3]: print("RES", k, "\nRES   OCT-NOV", st(a), "\nRES   DEC    ", st(b))
