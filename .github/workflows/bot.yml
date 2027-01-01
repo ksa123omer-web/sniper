@@ -2,12 +2,13 @@ name: sniper-bot
 on:
   workflow_dispatch:
   schedule:
-    # كل ساعة، لأن جدولة GitHub تتأخر. لا يعمل أكثر من بوت في نفس الوقت (concurrency)
-    - cron: "23 * * * *"
+    # كل ربع ساعة، لأن جدولة GitHub تتأخر. لا يعمل أكثر من بوت في نفس الوقت (concurrency)
+    - cron: "8,23,38,53 * * * *"
 concurrency:
   group: sniper-bot
 permissions:
   contents: write
+  actions: write
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -37,3 +38,9 @@ jobs:
           git commit -m "state"
           git pull --rebase
           git push
+      - name: continue today
+        run: |
+          [ -f again ] || exit 0
+          gh workflow run bot.yml -R ${{ github.repository }} --ref ${{ github.ref_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}

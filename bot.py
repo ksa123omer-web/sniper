@@ -1,5 +1,6 @@
-import os, json, time, datetime as dt, urllib.request, urllib.parse
+import os, json, time, traceback, datetime as dt, urllib.request, urllib.parse
 from zoneinfo import ZoneInfo
+import open_plan
 
 TOKEN = os.environ["TELEGRAM_TOKEN"].strip()
 CHAT = os.environ["CHAT_ID"].strip()
@@ -424,6 +425,13 @@ def announce(state, today, count):
         state["started"] = today
         save(state)
 
+def extras(bars, p):
+    """أدوات للتسجيل فقط في تنبيهات خطة الافتتاح (لا ندخل بسببها)"""
+    f = [x[1:5] for x in bars[-60:]]
+    tr = [max(x[1], y[3]) - min(x[2], y[3]) for y, x in zip(f[-15:], f[-14:])]
+    atr = sum(tr) / len(tr) if tr else 0
+    return [n for ok, n in ((atr and fvg(f, atr, p), "فجوة FVG"), (bos(f, p), "كسر هيكل BOS")) if ok]
+
 def main():
     syms = symbols()
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
@@ -448,6 +456,10 @@ def main():
             time.sleep(60)
             continue
         announce(state, today, len(syms))
+        try:
+            open_plan.step(state, api, send, save, extras)
+        except Exception:                 # خطأ هنا لا يوقف تنبيهات الأسهم
+            traceback.print_exc()
         for sym in [s for s, x in state["plans"].items() if x["date"] != today or time.time() >= x["until"]]:
             cancel(sym, state, "خلص وقت الخطة وما وصل لسعر الدخول.")
         allsyms = list(dict.fromkeys(syms + list(state["open"]) + list(state["plans"])))
@@ -471,6 +483,8 @@ def main():
                       and sum(d == today for d in state["sent"].values()) < MAX_PLANS):
                     scan(sym, p, move, state, today)
         time.sleep(30)
+    else:
+        open("again", "w").close()        # خلص وقت التشغيل واليوم ما انتهى: يبدأ تشغيل جديد
     save(state)
 
 if __name__ == "__main__":
