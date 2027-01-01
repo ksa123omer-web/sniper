@@ -3,19 +3,12 @@ on:
   push:
     branches: [open-alerts-check]
 permissions:
-  contents: read
+  actions: write
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m unittest test_open_plan && python -u check.py
+      - run: gh workflow run bot.yml -R ${{ github.repository }} --ref main
         env:
-          TELEGRAM_TOKEN: none
-          CHAT_ID: none
-          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
-          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          GH_TOKEN: ${{ github.token }}
