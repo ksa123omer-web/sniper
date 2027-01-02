@@ -65,5 +65,15 @@ class Step(unittest.TestCase):
         out, st = self.run_day({"NVDA": self.NV}, [T(10, 1), T(15, 56)])
         self.assertIn("⏰", out[-1]); self.assertEqual(st["plan15"]["open"], {})
 
+    def test_weekend_coins_only(self):
+        """السبت: لا يطلب نفيديا، ويرسل تنبيه العملة"""
+        b = [bar(T(9, 30, 2), 100, 101, 99, 100), bar(T(9, 45, 2), 100, 102, 100, 101.5)]
+        asked, out, st = [], [], {}
+        for now in (T(9, 46, 2), T(10, 1, 2)):
+            P.step(st, None, lambda t, r=None: out.append(t) or len(out), lambda s: None, lambda b, p: [], now,
+                   lambda s: asked.append(s) or [x for x in b if x[0] <= now and s == "QNT"], ("ZEC", "QNT"))
+        self.assertEqual(set(asked), {"ZEC", "QNT"})
+        self.assertIn("🚨", out[-1]); self.assertIn("QNT", out[-1])
+
 if __name__ == "__main__":
     unittest.main()

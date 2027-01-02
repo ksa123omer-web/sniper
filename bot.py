@@ -446,14 +446,22 @@ def main():
     save(state)
     while time.time() - start < MAX_RUN:
         now = dt.datetime.now(NY)
-        if now.weekday() >= 5 or str(now.date()) in HOLIDAYS:
-            break
+        closed = now.weekday() >= 5 or str(now.date()) in HOLIDAYS
         today, m = str(now.date()), now.hour * 60 + now.minute
+        if closed and m >= 16 * 60:
+            break
         if m >= 16 * 60:
             summary(state, today)
             break
         if m < 4 * 60:
             time.sleep(60)
+            continue
+        if closed:                        # سوق الأسهم مغلق: نراقب العملات فقط
+            try:
+                open_plan.step(state, api, send, save, extras, syms=tuple(open_plan.COINS))
+            except Exception:
+                traceback.print_exc()
+            time.sleep(30)
             continue
         announce(state, today, len(syms))
         try:
