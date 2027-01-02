@@ -31,7 +31,13 @@
    "ZEC-sweep",
    "QNT-orb",
    "QNT-crt-1798891200",
-   "ZEC-orb"
+   "ZEC-orb",
+   "ZEC-orb-1798905600",
+   "ZEC-orb-1798911000",
+   "ZEC-sweep-1798850700",
+   "ZEC-sweep-1798853400",
+   "QNT-orb-1798902000",
+   "QNT-orb-1798905600"
   ],
   "open": {},
   "lost": 1.0,
