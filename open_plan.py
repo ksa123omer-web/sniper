@@ -1,5 +1,6 @@
 """خطة الافتتاح: تنبيهات NVDA وZEC وQNT على شموع 15 دقيقة مكتملة (شراء فقط، بدون تنفيذ).
-أساسي: اختراق أول شمعة، ثم CRT. ثانوي: سحب قاع أمس، واختراق قمة أمس."""
+أساسي: اختراق أول شمعة، ثم CRT. ثانوي: سحب السيولة + FVG، وسحب قاع أمس، واختراق قمة أمس.
+كل شرط يتكرر: إذا انتهت فرصته (وقف أو هدف) وتحقق من جديد، يُرسل مرة ثانية. العملات تُراقب 24 ساعة."""
 import datetime as dt, json, time, urllib.request
 from zoneinfo import ZoneInfo
 
@@ -9,7 +10,7 @@ Q = 900                  # 15 دقيقة
 SETTLE = 10              # ثوانٍ ننتظرها بعد إقفال الشمعة
 MAX_AGE = 60 * 60        # لا نرسل شرطًا أقدم من ساعة
 DAY_LIMIT = 2.0          # حد خسارة اليوم %
-NAMES = {"orb": "اختراق أول شمعة (أساسي)", "crt": "CRT (أساسي)",
+NAMES = {"orb": "اختراق أول شمعة (أساسي)", "crt": "CRT (أساسي)", "fvg": "سحب سيولة ثم رجوع لفجوة FVG (ثانوي)",
          "sweep": "سحب قاع أمس (ثانوي)", "pdh": "اختراق قمة أمس (ثانوي)"}
 
 # الشمعة: (وقت البداية، فتح، أعلى، أدنى، إغلاق، حجم)
@@ -21,15 +22,79 @@ def regular(t):
     x = dt.datetime.fromtimestamp(t, NY)
     return 570 <= x.hour * 60 + x.minute < 960
 
+def ended(bars, i, stop):
+    """رقم الشمعة التي أنهت فرصة دخلت عند إقفال الشمعة i (وقف أو هدف)، أو None إذا ما زالت قائمة"""
+    target = bars[i][4] + 2 * (bars[i][4] - stop)
+    return next((j for j in range(i + 1, len(bars)) if bars[j][3] <= stop or bars[j][2] >= target), None)
+
 def back_inside(bars, low, high=None):
-    """نزل تحت القاع ثم أقفل فوقه. الوقف عند أدنى ذيل"""
-    wick, swept = float("inf"), False
-    for b in bars:
-        wick = min(wick, b[3])
-        swept = swept or b[3] < low
+    """نزل تحت القاع ثم أقفل فوقه، والوقف عند أدنى ذيل. يتكرر بعد انتهاء الفرصة السابقة"""
+    out, i, wick, swept = [], 0, float("inf"), False
+    while i < len(bars):
+        b = bars[i]
+        wick, swept = min(wick, b[3]), swept or b[3] < low
         if swept and b[4] > low:
-            return None if high and b[4] > high else (b, wick)
-    return None
+            if not high or b[4] <= high:
+                out.append((b, wick))
+                i = ended(bars, i, wick)
+                if i is None:
+                    break
+                wick, swept = float("inf"), False
+                if bars[i][4] > low:             # أقفل فوق القاع: ننتظر سحبًا جديدًا
+                    i += 1
+                continue
+            wick, swept = float("inf"), False
+        i += 1
+    return out
+
+def breaks(bars, level, before, first_stop=None):
+    """إقفال فوق المستوى بعد إقفال تحته. يتكرر بعد انتهاء الفرصة السابقة ورجوع السعر تحت المستوى"""
+    out, i, prev, wick = [], 0, before, before[3]
+    while i < len(bars):
+        b = bars[i]
+        if b[4] > level and prev[4] <= level:
+            stop = first_stop if first_stop is not None and not out else min(wick, b[3])
+            out.append((b, stop))
+            i = ended(bars, i, stop)
+            if i is None:
+                break
+            prev, wick = bars[i], bars[i][3]
+        else:
+            # الوقف للتكرار: أدنى سعر منذ رجوع السعر تحت المستوى
+            wick = b[3] if b[4] > level or prev[4] > level or not out else min(wick, b[3])
+            prev = b
+        i += 1
+    return out
+
+def fvg_returns(bars):
+    """النموذج الثاني: هبوط بقمم أدنى، سحب قاع سابق، إقفال فوق آخر قمة صغيرة يترك FVG، ثم أول رجوع للفجوة.
+    الوقف تحت ذيل السحب"""
+    n, out, used = len(bars), [], set()
+    tops = [i for i in range(2, n - 2) if bars[i][2] == max(x[2] for x in bars[i-2:i+3])]
+    lows = [i for i in range(2, n - 2) if bars[i][3] == min(x[3] for x in bars[i-2:i+3])]
+    for s in range(5, n):
+        t, l = [i for i in tops if i + 2 < s][-2:], [i for i in lows if i + 2 < s][-1:]
+        if len(t) < 2 or not l or s - t[0] > 48 or bars[t[1]][2] >= bars[t[0]][2]:
+            continue
+        low, wick = bars[l[0]][3], bars[s][3]
+        if not (wick < low < bars[s][4]):
+            continue
+        k = next((i for i in range(s, min(n, s + 13)) if bars[i][3] < wick or bars[i][4] > bars[t[1]][2]), None)
+        if k is None or bars[k][3] < wick or k in used:
+            continue
+        # الفجوة بين قمة الشمعة g-2 وقاع الشمعة g
+        g = next((i for i in range(min(n - 1, k + 1), s + 1, -1) if bars[i][3] > bars[i-2][2]), None)
+        if g is None:
+            continue
+        bottom, top = bars[g-2][2], bars[g][3]
+        for i in range(max(g, k) + 1, min(n, k + 25)):
+            if bars[i][3] <= wick or bars[i][4] <= bottom:
+                break
+            if bars[i][3] <= top:
+                out.append((bars[i], wick))
+                used.add(k)
+                break
+    return out
 
 def signals(bars, now, crypto):
     """كل الشروط المتحققة اليوم من الشموع المكتملة فقط"""
@@ -38,16 +103,15 @@ def signals(bars, now, crypto):
         return []
     start, out = at(now, 9, 30), []
 
-    def add(kind, b, stop, key=""):
-        if b[4] > stop:
-            out.append({"kind": kind, "key": kind + key, "time": b[0] + Q, "entry": b[4],
-                        "stop": stop, "target": b[4] + 2 * (b[4] - stop)})
+    def add(kind, hits):
+        for n, (b, stop) in enumerate(hits, 1):
+            if b[4] > stop:
+                out.append({"kind": kind, "key": f"{kind}-{int(b[0] + Q)}", "n": n, "time": b[0] + Q, "entry": b[4],
+                            "stop": stop, "target": b[4] + 2 * (b[4] - stop)})
 
     day = [b for b in bars if b[0] >= start]
     if day and day[0][0] == start:
-        hit = next((b for b in day[1:] if b[4] > day[0][2]), None)
-        if hit:
-            add("orb", hit, day[0][3])
+        add("orb", breaks(day[1:], day[0][2], day[0], day[0][3]))
 
     if crypto:
         block = bars[-1][0] // 14400 * 14400
@@ -59,24 +123,15 @@ def signals(bars, now, crypto):
         last = dt.datetime.fromtimestamp(old[-1][0], NY).date() if old else None
         yday = [b for b in old if dt.datetime.fromtimestamp(b[0], NY).date() == last]
         if day and day[-1][0] >= half:
-            block, cur, prev = half, [b for b in day if b[0] >= half], [b for b in day if b[0] < half]
+            cur, prev = [b for b in day if b[0] >= half], [b for b in day if b[0] < half]
         else:
-            block, cur, prev = start, day, yday[-10:]
+            cur, prev = day, yday[-10:]
     if prev and cur:
-        hit = back_inside(cur, min(b[3] for b in prev), max(b[2] for b in prev))
-        if hit:
-            add("crt", *hit, f"-{int(block)}")
+        add("crt", back_inside(cur, min(b[3] for b in prev), max(b[2] for b in prev)))
+    add("fvg", [h for h in fvg_returns(bars[-120:]) if crypto or h[0][0] >= start])
     if yday and today:
-        hit = back_inside(today, min(b[3] for b in yday))
-        if hit:
-            add("sweep", *hit)
-        top, before = max(b[2] for b in yday), yday[-1]
-        for b in today:
-            if b[4] > top:
-                if before[4] <= top:
-                    add("pdh", b, min(b[3], before[3]))
-                break
-            before = b
+        add("sweep", back_inside(today, min(b[3] for b in yday)))
+        add("pdh", breaks(today, max(b[2] for b in yday), yday[-1]))
     return out
 
 def outcome(t, bars):
@@ -137,6 +192,8 @@ def alert_text(sym, s, also, price, falling, extra, lost):
     qty = min(1000 * part / 100 / risk, 1000 / s["entry"])
     head = "⛔ تحقق الشرط، لكن لا تدخل: SPUS يكسر لأسفل" if falling else "🚨 تحقق الشرط"
     lines = [head, "", label(sym), f"🧠 الأداة: {NAMES[s['kind']]}"]
+    if s.get("n", 1) > 1:
+        lines.append(f"🔁 فرصة رقم {s['n']} لنفس الشرط، بعد انتهاء السابقة")
     if also:
         lines.append("➕ تحقق معه: " + "، ".join(NAMES[k] for k in also))
     lines += ["", f"✅ الدخول: {num(s['entry'])}$", f"🛑 الوقف: {num(s['stop'])}$ ({-risk / s['entry'] * 100:.2f}%)",
@@ -157,13 +214,15 @@ def alert_text(sym, s, also, price, falling, extra, lost):
 # ---------- التشغيل ----------
 
 def step(state, api, send, save, extras, now=None, fetch=None, syms=None):
-    """يُستدعى في كل دورة من البوت. syms: العملات فقط إذا كان سوق الأسهم مغلقًا"""
+    """يُستدعى في كل دورة من البوت. syms: العملات فقط خارج وقت الأسهم"""
     now = now or time.time()
     day = str(dt.datetime.fromtimestamp(now, NY).date())
     st = state.setdefault("plan15", {})
     if st.get("date") != day:
+        keep = {k: t for k, t in st.get("open", {}).items() if t["sym"] in COINS}   # العملات تكمل لليوم التالي
+        sent = st.get("sent", [])[-200:]
         st.clear()
-        st.update(date=day, sent=[], open={}, lost=0, levels=False)
+        st.update(date=day, sent=sent, open=keep, lost=0, levels=False)
     fetch = fetch or (lambda s: coin_bars(COINS[s]) if s in COINS else stock_bars(api, s, now))
     data = {s: fetch(s) for s in (syms or (STOCK, *COINS))}
     done, start, end = now - SETTLE, at(now, 9, 30), at(now, 15, 55)
@@ -181,12 +240,12 @@ def step(state, api, send, save, extras, now=None, fetch=None, syms=None):
     for sym, bars in data.items():
         if not bars:
             continue
-        price = bars[-1][4]
+        price, over = bars[-1][4], sym not in COINS and now >= end
         for key, t in list(st["open"].items()):
             if t["sym"] != sym:
                 continue
             res = outcome(t, bars)
-            if not res and now >= end:
+            if not res and over:
                 res = "end"
             if not res:
                 continue
@@ -198,7 +257,7 @@ def step(state, api, send, save, extras, now=None, fetch=None, syms=None):
                     st["lost"] += 0.5 if sym in COINS else 1.0
                 del st["open"][key]
                 save(state)
-        if now >= end:
+        if over:
             continue
 
         new = [s for s in signals(bars, done, sym in COINS) if f"{sym}-{s['key']}" not in st["sent"]]
