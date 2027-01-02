@@ -24,5 +24,17 @@
  },
  "log": [],
  "summary": "2026-12-31",
- "plans": {}
+ "plans": {},
+ "plan15": {
+  "date": "2027-01-02",
+  "sent": [
+   "ZEC-sweep",
+   "QNT-orb",
+   "QNT-crt-1798891200",
+   "ZEC-orb"
+  ],
+  "open": {},
+  "lost": 1.0,
+  "levels": true
+ }
 }
