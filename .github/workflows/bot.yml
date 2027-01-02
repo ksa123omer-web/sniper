@@ -1,6 +1,11 @@
 name: sniper-bot
 on:
   workflow_dispatch:
+    inputs:
+      quiet:
+        description: "بدون رسالة «البوت شغال»"
+        type: boolean
+        default: false
   schedule:
     # كل ربع ساعة، لأن جدولة GitHub تتأخر. لا يعمل أكثر من بوت في نفس الوقت (concurrency)
     - cron: "8,23,38,53 * * * *"
@@ -22,6 +27,7 @@ jobs:
           python-version: "3.12"
       - run: python -u bot.py
         env:
+          QUIET: ${{ inputs.quiet }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
@@ -38,9 +44,9 @@ jobs:
           git commit -m "state"
           git pull --rebase
           git push
-      - name: continue today
+      - name: continue
         run: |
           [ -f again ] || exit 0
-          gh workflow run bot.yml -R ${{ github.repository }} --ref ${{ github.ref_name }}
+          gh workflow run bot.yml -R ${{ github.repository }} --ref ${{ github.ref_name }} -f quiet=true
         env:
           GH_TOKEN: ${{ github.token }}

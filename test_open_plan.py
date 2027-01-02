@@ -28,6 +28,27 @@ class Signals(unittest.TestCase):
         b = [bar(t0 - 14400 + i * 900, 50, 52, 48, 50) for i in range(16)] + [bar(t0, 48.5, 49, 47, 48.6)]
         self.assertEqual([s["kind"] for s in P.signals(b, t0 + 900, True)], ["crt"])
 
+    def test_orb_repeats_after_stop(self):
+        """فرصة أولى خاطئة ضربت الوقف، ثم اختراق ثانٍ: تنبيهان، وقف الثاني عند أدنى سعر بينهما"""
+        b = [bar(T(9, 30), 100, 101, 99, 100), bar(T(9, 45), 100, 102, 100, 101.5), bar(T(10, 0), 101, 101, 98, 98.5),
+             bar(T(10, 15), 98.5, 100, 97, 99.5), bar(T(10, 30), 99.5, 102, 99, 101.6), bar(T(10, 45), 101.6, 102, 101.2, 101.8)]
+        k = [s for s in P.signals(PREV + b, T(11, 0), False) if s["kind"] == "orb"]
+        self.assertEqual([(s["n"], s["entry"], s["stop"]) for s in k], [(1, 101.5, 99), (2, 101.6, 97)])
+    def test_no_repeat_while_running(self):
+        b = [bar(T(9, 30), 100, 101, 99, 100), bar(T(9, 45), 100, 102, 100, 101.5), bar(T(10, 0), 101, 101.5, 100, 100.5),
+             bar(T(10, 15), 100.5, 102, 100, 101.4)]
+        self.assertEqual(sum(s["kind"] == "orb" for s in P.signals(PREV + b, T(10, 30), False)), 1)
+    def test_sweep_repeats(self):
+        b = [bar(0, 10, 10.2, 9.5, 10.1), bar(900, 10.1, 10.2, 9.4, 9.6), bar(1800, 9.6, 10.3, 9.5, 10.2)]
+        self.assertEqual([w for _, w in P.back_inside(b, 10)], [9.5, 9.4])
+    def test_fvg_return(self):
+        v = [(19, 19.5, 18.9, 19.3), (19.3, 19.8, 19, 19.7), (19.7, 20, 19, 19.1), (19.1, 19.2, 18, 18.1), (18.1, 18.4, 17.2, 17.5),
+             (17.5, 18.2, 17.4, 18), (18, 18.5, 17.6, 18.2), (18.2, 18.3, 17.4, 17.5), (17.5, 17.7, 17.25, 17.3),
+             (17.3, 17.4, 16.5, 17.3), (17.3, 18, 17.2, 17.9), (17.9, 19, 17.8, 18.9), (18.9, 19.4, 18.4, 19.2), (19.2, 19.3, 18.2, 18.6)]
+        b = [bar(i * 900, *x) for i, x in enumerate(v)]
+        self.assertEqual(P.fvg_returns(b[:-1]), [])
+        self.assertEqual(P.fvg_returns(b), [(b[-1], 16.5)])
+
 class Step(unittest.TestCase):
     def run_day(self, data, times, ok=True):
         out, st = [], {}
@@ -74,6 +95,17 @@ class Step(unittest.TestCase):
                    lambda s: asked.append(s) or [x for x in b if x[0] <= now and s == "QNT"], ("ZEC", "QNT"))
         self.assertEqual(set(asked), {"ZEC", "QNT"})
         self.assertIn("🚨", out[-1]); self.assertIn("QNT", out[-1])
+
+    def test_coin_trade_carries_over_midnight(self):
+        b = [bar(T(9, 30, 2), 100, 101, 99, 100), bar(T(9, 45, 2), 100, 102, 100, 101.5)]
+        out, st = [], {}
+        go = lambda now, bars: P.step(st, None, lambda t, r=None: out.append(t) or len(out), lambda s: None,
+                                      lambda b, p: [], now, lambda s: bars if s == "QNT" else [], ("ZEC", "QNT"))
+        go(T(10, 1, 2), b)
+        go(T(15, 58, 2), b)
+        self.assertEqual(len(st["plan15"]["open"]), 1)
+        go(T(0, 20, 3), b + [bar(T(0, 0, 3), 101, 107, 101, 106)])
+        self.assertTrue(any("🏆" in x for x in out)); self.assertNotIn(101.5, [t["entry"] for t in st["plan15"]["open"].values()])
 
 if __name__ == "__main__":
     unittest.main()

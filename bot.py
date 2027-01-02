@@ -434,7 +434,7 @@ def extras(bars, p):
 
 def main():
     syms = symbols()
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("QUIET") != "true":
         test = api("v2/stocks/snapshots", symbols="AAPL", feed="iex")
         ok = "متصل" if "error" not in test else f"خطأ {test['error']}"
         send(f"✅ البوت شغال، الأسهم: {len(syms)}\nAlpaca: {ok}")
@@ -448,15 +448,9 @@ def main():
         now = dt.datetime.now(NY)
         closed = now.weekday() >= 5 or str(now.date()) in HOLIDAYS
         today, m = str(now.date()), now.hour * 60 + now.minute
-        if closed and m >= 16 * 60:
-            break
-        if m >= 16 * 60:
+        if not closed and m >= 16 * 60:
             summary(state, today)
-            break
-        if m < 4 * 60:
-            time.sleep(60)
-            continue
-        if closed:                        # سوق الأسهم مغلق: نراقب العملات فقط
+        if closed or not 4 * 60 <= m < 16 * 60:     # خارج وقت الأسهم: نراقب العملات فقط، 24 ساعة
             try:
                 open_plan.step(state, api, send, save, extras, syms=tuple(open_plan.COINS))
             except Exception:
@@ -491,8 +485,7 @@ def main():
                       and sum(d == today for d in state["sent"].values()) < MAX_PLANS):
                     scan(sym, p, move, state, today)
         time.sleep(30)
-    else:
-        open("again", "w").close()        # خلص وقت التشغيل واليوم ما انتهى: يبدأ تشغيل جديد
+    open("again", "w").close()            # خلص وقت هذا التشغيل: يبدأ تشغيل جديد مباشرة
     save(state)
 
 if __name__ == "__main__":
