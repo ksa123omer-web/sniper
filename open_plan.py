@@ -156,8 +156,8 @@ def alert_text(sym, s, also, price, falling, extra, lost):
 
 # ---------- التشغيل ----------
 
-def step(state, api, send, save, extras, now=None, fetch=None):
-    """يُستدعى في كل دورة من البوت"""
+def step(state, api, send, save, extras, now=None, fetch=None, syms=None):
+    """يُستدعى في كل دورة من البوت. syms: العملات فقط إذا كان سوق الأسهم مغلقًا"""
     now = now or time.time()
     day = str(dt.datetime.fromtimestamp(now, NY).date())
     st = state.setdefault("plan15", {})
@@ -165,7 +165,7 @@ def step(state, api, send, save, extras, now=None, fetch=None):
         st.clear()
         st.update(date=day, sent=[], open={}, lost=0, levels=False)
     fetch = fetch or (lambda s: coin_bars(COINS[s]) if s in COINS else stock_bars(api, s, now))
-    data = {s: fetch(s) for s in (STOCK, *COINS)}
+    data = {s: fetch(s) for s in (syms or (STOCK, *COINS))}
     done, start, end = now - SETTLE, at(now, 9, 30), at(now, 15, 55)
 
     if not st["levels"] and start + Q + SETTLE <= now < start + 4 * Q:
