@@ -47,7 +47,26 @@ class Signals(unittest.TestCase):
              (17.3, 17.4, 16.5, 17.3), (17.3, 18, 17.2, 17.9), (17.9, 19, 17.8, 18.9), (18.9, 19.4, 18.4, 19.2), (19.2, 19.3, 18.2, 18.6)]
         b = [bar(i * 900, *x) for i, x in enumerate(v)]
         self.assertEqual(P.fvg_returns(b[:-1]), [])
-        self.assertEqual(P.fvg_returns(b), [(b[-1], 16.5)])
+        self.assertEqual([x[:2] for x in P.fvg_returns(b)], [(b[-1], 16.5)])
+
+    def test_flag(self):
+        b = [bar(i * 900, 10, 10.2, 9.8, 10) for i in range(20)]
+        b += [bar((20 + i) * 900, 10 + i * .5, 10.6 + i * .5, 9.9 + i * .5, 10.5 + i * .5) for i in range(8)]
+        b += [bar((28 + i) * 900, 14, 14.1, 13.8, 14) for i in range(4)] + [bar(32 * 900, 14, 14.5, 14, 14.4)]
+        self.assertEqual([x[:2] for x in P.flags(b)], [(b[-1], 13.8)])
+    def trap_bars(self):
+        """قمة 105، قاع 100، كسر إلى 112، رجوع للأوردر بلوك، فخ، إقفال تحت قاعه، كسر ثانٍ، رجوع"""
+        c = [102, 103, 104, 104.5, 104.8, 105, 104, 103, 102, 101.5, 101, 100.2, 102, 104, 106, 108, 110, 112,
+             108, 104, 103.2, 103, 103.6, 103.8, 103, 102, 101, 101.8, 102.5, 104.2, 102.5, 101.5, 100.6, 101.5, 103, 104.6, 103, 101.5]
+        return [bar(i * 900, a, max(a, x) + .1, min(a, x) - .1, x) for i, (a, x) in enumerate(zip([101.5] + c, c))]
+    def test_trap_needs_all_steps(self):
+        b = self.trap_bars()
+        hit = P.traps(b)
+        self.assertEqual(len(hit), 1)
+        last, stop, goal, marks = hit[0]
+        self.assertEqual(last, b[-1]); self.assertLess(stop, 101); self.assertAlmostEqual(goal, 112.1)
+        self.assertGreaterEqual(goal - last[4], 2 * (last[4] - stop))
+        self.assertEqual(P.traps(b[:-1]), [])
 
 class Step(unittest.TestCase):
     def run_day(self, data, times, ok=True):
@@ -106,6 +125,17 @@ class Step(unittest.TestCase):
         self.assertEqual(len(st["plan15"]["open"]), 1)
         go(T(0, 20, 3), b + [bar(T(0, 0, 3), 101, 107, 101, 106)])
         self.assertTrue(any("🏆" in x for x in out)); self.assertNotIn(101.5, [t["entry"] for t in st["plan15"]["open"].values()])
+
+    def test_photo_then_text_fallback(self):
+        for broken in (False, True):
+            sent, shots = [], []
+            def photo(text, reply, title, bars, **k):
+                if broken:
+                    raise ValueError
+                shots.append((text, k)); return 7
+            P.step({}, None, lambda t, r=None: sent.append(t) or 1, lambda s: None, lambda b, p: [], T(10, 1),
+                   lambda s: self.NV if s == "NVDA" else [], photo=photo)
+            self.assertEqual((sum("🚨" in x for x in sent), len(shots)), (1, 0) if broken else (0, 1))
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,6 +55,40 @@ def send(text, reply=None):
         print("خطأ تيليجرام:", getattr(e, "code", type(e).__name__))
         return None
 
+def photo(text, reply, title, bars, **k):
+    """يرسل الرسم والنص تحته. إذا النص أطول من حد تيليجرام يُرسل النص ثم الرسم ردًا عليه"""
+    import chart
+    png = chart.draw(title, bars, **k)
+    short = len(text.encode("utf-16-le")) // 2 <= 1000
+    mid = None if short else send(text, reply)
+    if not short and not mid:
+        return None
+    q = {"chat_id": CHAT, "caption": text if short else title}
+    if mid or reply:
+        q.update(reply_to_message_id=mid or reply, allow_sending_without_reply="true")
+    edge = "----sniper" + os.urandom(8).hex()
+    body = b"".join(f'--{edge}\r\nContent-Disposition: form-data; name="{a}"\r\n\r\n{b}\r\n'.encode() for a, b in q.items())
+    body += (f'--{edge}\r\nContent-Disposition: form-data; name="photo"; filename="chart.png"\r\n'
+             "Content-Type: image/png\r\n\r\n").encode() + png + f"\r\n--{edge}--\r\n".encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/sendPhoto", body,
+                                 {"Content-Type": f"multipart/form-data; boundary={edge}"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return mid or json.load(r)["result"]["message_id"]
+    except Exception as e:
+        print("خطأ تيليجرام صورة:", getattr(e, "code", type(e).__name__))
+        return mid
+
+def plan_photo(text, sym, b, pl):
+    """رسم خطة السهم على شموع 5 دقائق: منطقة الدخول، والاختراق البديل، والوقف، والهدف الأول"""
+    day = dt.datetime.now(NY).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    keys = sorted({x[0] // 5 for x in b})
+    bars = [(day + k * 300, *f, 0) for k, f in zip(keys, five(b))]
+    a, c, t0 = pl["pull"], pl["break"], bars[max(0, len(bars) - 20)][0]
+    return photo(text, None, f"{sym}: خطة الدخول", bars, entry=a["entry"], stop=a["stop"], target=a["targets"][0],
+                 since=bars[-1][0], q=300, marks=[("zone", t0, a["low"], a["entry"], "منطقة الدخول"),
+                                                  ("line", t0, c["entry"], None, c["entry"], "اختراق بديل")])
+
 def symbols():
     out = []
     for line in open("symbols.txt", encoding="utf-8"):
@@ -324,7 +358,13 @@ def scan(sym, p, move, state, today):
     if not pl:
         return
     end = min(now + dt.timedelta(minutes=VALID_MIN), now.replace(hour=FLAT // 60, minute=FLAT % 60))
-    mid = send(plan_text(sym, p, move, sig, pl, headline(sym), end.astimezone(RIYADH).strftime("%H:%M")))
+    text = plan_text(sym, p, move, sig, pl, headline(sym), end.astimezone(RIYADH).strftime("%H:%M"))
+    try:
+        mid = plan_photo(text, sym, b, pl)
+    except Exception as e:
+        print("خطأ رسم:", type(e).__name__, e)
+        mid = None
+    mid = mid or send(text)
     if mid:
         state["plans"][sym] = {"date": today, "until": end.timestamp(), "msg": mid, "since": 0,
                                "atr": pl["atr"], "pull": pl["pull"], "break": pl["break"]}
@@ -437,7 +477,15 @@ def main():
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("QUIET") != "true":
         test = api("v2/stocks/snapshots", symbols="AAPL", feed="iex")
         ok = "متصل" if "error" not in test else f"خطأ {test['error']}"
-        send(f"✅ البوت شغال، الأسهم: {len(syms)}\nAlpaca: {ok}")
+        hello = f"✅ البوت شغال، الأسهم: {len(syms)}\nAlpaca: {ok}"
+        mid = None
+        try:                              # رسم حي للتأكد من أن الرسومات تصل
+            bars = open_plan.coin_bars("ZEC-USD")
+            mid = photo(hello + "\n🖼️ الرسومات تعمل. هذا شارت ZEC الآن", None, "ZEC: الشارت الآن", bars)
+        except Exception as e:
+            print("خطأ رسم:", type(e).__name__, e)
+        if not mid:
+            send(hello + "\n⚠️ الرسومات لا تعمل، والتنبيهات تصل نصًا")
     start = time.time()
     state = load()
     for k in ("open", "sent", "plans"):
@@ -452,14 +500,14 @@ def main():
             summary(state, today)
         if closed or not 4 * 60 <= m < 16 * 60:     # خارج وقت الأسهم: نراقب العملات فقط، 24 ساعة
             try:
-                open_plan.step(state, api, send, save, extras, syms=tuple(open_plan.COINS))
+                open_plan.step(state, api, send, save, extras, syms=tuple(open_plan.COINS), photo=photo)
             except Exception:
                 traceback.print_exc()
             time.sleep(30)
             continue
         announce(state, today, len(syms))
         try:
-            open_plan.step(state, api, send, save, extras)
+            open_plan.step(state, api, send, save, extras, photo=photo)
         except Exception:                 # خطأ هنا لا يوقف تنبيهات الأسهم
             traceback.print_exc()
         for sym in [s for s, x in state["plans"].items() if x["date"] != today or time.time() >= x["until"]]:
